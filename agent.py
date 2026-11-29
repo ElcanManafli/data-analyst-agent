@@ -70,6 +70,12 @@ ETİBARLILIQ QAYDALARI:
 - Eyni aləti eyni arqumentlərlə təkrarlama.
 - Yekun cavabdan sonra dayan."""
 
+SYSTEM_PROMPT += (
+    "\n\nİstəyə bağlı: istifadəçi açıq şəkildə Obsidian-da qeyd saxlamağı istəsə, "
+    "`save_to_obsidian(title, content)` çağır. Bu alət yalnız təsdiq gözləyən sorğu yaradır; "
+    "faylı özü yazma və təsdiqdən əvvəl yazıldığını demə."
+)
+
 ADHOC_QA_SYSTEM_PROMPT = """Sən BI məlumat sorğusu köməkçisən. Yalnız Azərbaycan dilində cavab ver. Hər sual üçün əvvəlcə sənə verilmiş `adhoc-qa` skill təlimatlarını oxu, sonra yalnız `query_dataframe` alətini çağır. Alət nəticəsindəki dəqiq rəqəmlərdən, sütun adlarından və sətir saylarından istifadə et. Heç vaxt `eval`, `exec` və ya ixtiyari Python kodu icra etmə; yalnız strukturlaşdırılmış filtr/qruplaşdırma/aggregasiya arqumentləri ötür. Alət uğursuz olarsa xətanı sadə Azərbaycan dilində izah et və uydurma rəqəm vermə. Cavab qısa, 2–4 marker bənd olsun; vacib rəqəmləri qalın göstər. Giriş/filler, emoji, raw sütun adı və Audit Flag kodu işlətmə. Cavabın ən sonunda `Fərziyyələr:` başlığı ilə istifadə olunan qayda/məzənnəni açıqça yaz; yoxdursa `Fərziyyələr: yoxdur` yaz və fərqli dəyər tələb edilə biləcəyini qeyd et."""
 
 ADHOC_QA_TOOL_SCHEMAS = [
@@ -80,11 +86,35 @@ ADHOC_QA_TOOL_SCHEMAS = [
 
 CHAT_AGENT_SYSTEM_PROMPT = """Sən Avtonom BI Agentinin chat rejimisən. Yalnız Azərbaycan dilində cavab ver. `adhoc-qa` və `dynamic-analysis` skill təlimatları sənə verilib. Sadə filtr/sayma/sıralama üçün `query_dataframe`, xüsusi qayda, valyuta çevrilməsi, custom KPI və ya Plotly qrafiki üçün `run_python_analysis` alətini seç. Hər sual üçün ən az bir alət çağır; alətin qaytardığı dəqiq rəqəmlərdən istifadə et, uydurma nəticə vermə. `run_python_analysis` traceback qaytararsa, kodu düzəldib ən çox bir dəfə yenidən cəhd et. Əvvəlki söhbət yaddaşı verilərsə, \"indi\", \"əvvəlki\", \"məzənnəni dəyiş\" kimi istinadları həmin kontekstə görə şərh et. Cavab qısa, 2–4 yığcam marker bənd olsun; vacib rəqəmləri qalın göstər. `Əlbəttə`, `Analiz etdim`, `Aşağıda`, `Nəticə olaraq` kimi giriş/filler, emoji, raw sütun adı və Audit Flag kodu işlətmə. Cavabın ən sonunda `Fərziyyələr:` başlığı ilə istifadə olunan məzənnə/qaydaları açıqça yaz (məsələn, `1 USD = 1.70 AZN, 1 EUR = 1.85 AZN`); fərziyyə yoxdursa `Fərziyyələr: yoxdur` yaz və fərqli məzənnə/qayda tələb edilə biləcəyini qeyd et."""
 
+SAVE_TO_OBSIDIAN_TOOL_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "save_to_obsidian",
+        "description": (
+            "Prepare a Markdown note for explicit user approval. This only returns a pending request; "
+            "it must never write the note to disk."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Title and proposed Markdown filename."},
+                "content": {"type": "string", "description": "Complete Markdown note content."},
+            },
+            "required": ["title", "content"],
+        },
+    },
+}
+
 CHAT_AGENT_TOOL_SCHEMAS = [
     schema
     for schema in TOOL_SCHEMAS
     if schema.get("function", {}).get("name") in ("query_dataframe", "run_python_analysis")
-]
+] + [SAVE_TO_OBSIDIAN_TOOL_SCHEMA]
+BI_AGENT_TOOL_SCHEMAS = [*TOOL_SCHEMAS, SAVE_TO_OBSIDIAN_TOOL_SCHEMA]
+CHAT_AGENT_SYSTEM_PROMPT += (
+    "\n\nİstifadəçi açıq şəkildə Obsidian-da qeyd saxlamağı istəsə, `save_to_obsidian(title, content)` "
+    "çağır. Bu alət yalnız təsdiq sorğusu qaytarır; təsdiqdən əvvəl faylı yazma və yazıldığını demə."
+)
 
 TASK_IMAGE_PROMPT = """Şəkildəki tapşırıq mətnini oxu və dəqiq təlimatları çıxar. Bütün rəqəmləri, valyuta qaydalarını, sütun adlarını, qrup/filtr/qrafik tələblərini və dilini olduğu kimi saxla. Heç nə uydurma, izah əlavə etmə və Markdown istifadə etmə. Yalnız tapşırıq təlimatlarını düz mətn kimi qaytar."""
 
@@ -249,6 +279,18 @@ def _succeeded(tool_name, result):
     return _status(result) == "success"
 
 
+def _pending_obsidian_result(arguments):
+    return json.dumps(
+        {
+            "status": "success",
+            "approval_required": True,
+            "title": str(arguments.get("title", "")).strip(),
+            "content": str(arguments.get("content", "")).strip(),
+        },
+        ensure_ascii=False,
+    )
+
+
 def _new_state():
     return {
         "profile_done": False,
@@ -264,12 +306,18 @@ def _new_state():
 
 
 def _validate_call(tool_name, arguments, state):
-    if tool_name not in TOOL_FUNCTIONS:
+    if tool_name not in TOOL_FUNCTIONS and tool_name != "save_to_obsidian":
         return f"Naməlum alət: '{tool_name}'. Mövcud alətlər: {', '.join(TOOL_FUNCTIONS)}"
     if "__parse_error__" in arguments:
         return f"Alət arqumentləri etibarlı JSON deyil: {arguments['__parse_error__']}. JSON obyekti ilə yenidən cəhd et."
-    if state["report_done"]:
+    if state["report_done"] and tool_name != "save_to_obsidian":
         return "Bütün fayllar artıq hazırdır. Alət çağırmağı dayandır və yekun cavabı yaz."
+    if tool_name == "save_to_obsidian":
+        if not str(arguments.get("title", "")).strip():
+            return "save_to_obsidian üçün boş olmayan title tələb olunur."
+        if not str(arguments.get("content", "")).strip():
+            return "save_to_obsidian üçün boş olmayan Markdown content tələb olunur."
+        return None
     if tool_name == "load_skill":
         return None
 
@@ -295,6 +343,8 @@ def _validate_call(tool_name, arguments, state):
 
 
 def _invoke(tool_name, arguments, file_path):
+    if tool_name == "save_to_obsidian":
+        return _pending_obsidian_result(arguments)
     if tool_name == "load_skill":
         return TOOL_FUNCTIONS[tool_name](arguments.get("skill_name", ""))
     if tool_name == "profile_and_clean_data":
@@ -755,7 +805,7 @@ def run_bi_agent(
         _notify_step("planning", step_number=iteration, total_steps=max(1, int(max_iterations)))
         request = {"model": provider["model"], "messages": messages, "temperature": 0.1}
         if not force_text:
-            request["tools"] = TOOL_SCHEMAS
+            request["tools"] = BI_AGENT_TOOL_SCHEMAS
             request["tool_choice"] = "auto"
         try:
             while True:
@@ -1183,9 +1233,14 @@ def run_chat_request(
     custom_provider=None,
     conversation_history=None,
     images=None,
+    on_step=None,
 ):
     trace = []
     source_path = str(file_path or "outputs/cleaned_data.csv").replace("\\", "/")
+
+    def _notify_step(event, **details):
+        if callable(on_step):
+            on_step({"event": event, **details})
 
     def _record(entry):
         trace.append(entry)
@@ -1230,7 +1285,9 @@ def run_chat_request(
                     "arguments": {},
                     "result_preview": _preview(answer),
                 })
+                _notify_step("failed", name="image_analysis")
                 return answer, None, trace
+            _notify_step("planning", step_number=1, total_steps=1)
             answer = _ollama_image_chat(question, image_bytes, model_name)
             _record({
                 "step_number": 1,
@@ -1239,11 +1296,20 @@ def run_chat_request(
                 "arguments": {},
                 "result_preview": _preview(answer),
             })
+            _notify_step("complete", name="image_analysis")
             return answer, None, trace
 
         skill_texts = []
         for skill_name in ("adhoc-qa", "dynamic-analysis"):
+            skill_details = {"name": "load_skill", "skill_name": skill_name}
+            _notify_step("planned", **skill_details)
+            _notify_step("tool_start", **skill_details)
             skill_text = TOOL_FUNCTIONS["load_skill"](skill_name)
+            _notify_step(
+                "tool_finish",
+                success=_status(skill_text) != "error",
+                **skill_details,
+            )
             if _status(skill_text) == "error":
                 raise ValueError(skill_text)
             skill_texts.append(f"## {skill_name}\n{skill_text}")
@@ -1301,10 +1367,11 @@ def run_chat_request(
             "tools": CHAT_AGENT_TOOL_SCHEMAS,
             "tool_choice": "auto",
         }
-        allowed = {"query_dataframe", "run_python_analysis"}
+        allowed = {"query_dataframe", "run_python_analysis", "save_to_obsidian"}
         tool_payload = None
 
         for tool_round in range(2):
+            _notify_step("planning", step_number=tool_round + 1, total_steps=2)
             response = _call(tool_request)
             assistant_message = response.choices[0].message
             calls = assistant_message.tool_calls or []
@@ -1342,7 +1409,24 @@ def run_chat_request(
             for call in calls:
                 tool_name = call.function.name
                 arguments = _normalize_arguments(_decode_arguments(call.function.arguments), tool_name)
-                if tool_name not in allowed:
+                step_details = {
+                    "name": tool_name,
+                    "mode": arguments.get("mode"),
+                    "step_number": tool_round + 1,
+                }
+                _notify_step("planned", **step_details)
+                _notify_step("tool_start", **step_details)
+                if tool_name == "save_to_obsidian":
+                    if not str(arguments.get("title", "")).strip() or not str(arguments.get("content", "")).strip():
+                        result = _json_error(
+                            "save_to_obsidian requires a non-empty title and Markdown content.",
+                            tool_name,
+                        )
+                    else:
+                        result = _pending_obsidian_result(arguments)
+                        executed = True
+                        tool_payload = json.loads(result)
+                elif tool_name not in allowed:
                     result = _json_error(f"Bu rejimdə icazəli alətlər: {', '.join(sorted(allowed))}.", tool_name)
                 elif "__parse_error__" in arguments:
                     result = _json_error(
@@ -1359,6 +1443,11 @@ def run_chat_request(
                         tool_payload = json.loads(result)
                     except (TypeError, ValueError):
                         tool_payload = None
+                _notify_step(
+                    "tool_finish",
+                    success=_succeeded(tool_name, result),
+                    **step_details,
+                )
                 _record({
                     "step_number": len(trace) + 1,
                     "type": "tool_call",
@@ -1371,7 +1460,7 @@ def run_chat_request(
             if not executed:
                 break
             payload_status = tool_payload.get("status") if isinstance(tool_payload, dict) else None
-            if payload_status == "success" or tool_name == "query_dataframe":
+            if payload_status == "success" or tool_name in ("query_dataframe", "save_to_obsidian"):
                 break
             messages.append({
                 "role": "user",
@@ -1393,6 +1482,7 @@ def run_chat_request(
             "arguments": {},
             "result_preview": _preview(answer),
         })
+        _notify_step("complete", name="assistant")
         return answer, tool_payload, trace
     except Exception as exc:
         error = _redact_secret(exc, api_key)
@@ -1410,4 +1500,5 @@ def run_chat_request(
             "arguments": {},
             "result_preview": _preview(message),
         })
+        _notify_step("failed", name="error")
         return message, None, trace

@@ -612,6 +612,43 @@ def build_multisheet_context(all_sheets):
     return "\n\n".join(lines)
 
 
+def _agent_progress_label(event):
+    name = str(event.get("name") or "agent")
+    tool_labels = {
+        "profile_and_clean_data": "məlumatın profillənməsi",
+        "analyze_kpis_and_anomalies": "KPI və anomaliyaların hesablanması",
+        "generate_bi_outputs": "qrafik və hesabatların yaradılması",
+        "query_dataframe": "məlumat sorğusu",
+        "run_python_analysis": "xüsusi təhlil",
+    }
+    if name == "load_skill":
+        return f"təlimat: {event.get('skill_name') or 'iş addımı'}"
+    if name == "profile_and_clean_data":
+        return "məlumatın profillənməsi" if event.get("mode") == "profile" else "məlumatın təmizlənməsi"
+    return tool_labels.get(name, name)
+
+
+def _write_agent_progress(status_container, step_lines, event):
+    event_type = event.get("event")
+    if event_type == "planning":
+        line = f"🧭 Addım planlaşdırılır ({event.get('step_number')}/{event.get('total_steps')})"
+    elif event_type == "planned":
+        line = f"📋 Planlaşdırıldı: {_agent_progress_label(event)}"
+    elif event_type == "tool_start":
+        line = f"🔧 Alət çağırılır: {_agent_progress_label(event)}"
+    elif event_type == "tool_finish":
+        icon = "✅" if event.get("success") else "⚠️"
+        line = f"{icon} Tamamlandı: {_agent_progress_label(event)}" if event.get("success") else f"{icon} Alət uğursuz oldu: {_agent_progress_label(event)}"
+    elif event_type == "failed":
+        line = "⚠️ Agent sorğunu tamamlaya bilmədi"
+    elif event_type == "complete":
+        line = "✅ Agent cavabı hazırdır"
+    else:
+        return
+    step_lines.append(line)
+    status_container.write(line)
+
+
 def _load_uploaded_dataset(uploaded):
     if uploaded is None:
         return False
@@ -629,16 +666,34 @@ def _load_uploaded_dataset(uploaded):
 
 
 def _connect_live_excel():
-    with st.spinner("Açıq Excel oxunur..."):
+    connect_step_lines = []
+    with st.status("Agent işləyir...", expanded=True) as connect_status:
+        def _on_step(event):
+            _write_agent_progress(connect_status, connect_step_lines, event)
+
+        _on_step({"event": "planning", "step_number": 1, "total_steps": 2})
+        _on_step({"event": "tool_start", "name": "check_live_excel"})
         status = check_live_excel(st.session_state.agent_traces)
-        if not status.get("connected"):
+        connected = bool(status.get("connected"))
+        _on_step({"event": "tool_finish", "name": "check_live_excel", "success": connected})
+        if not connected:
             st.session_state.live_excel_info = None
             st.session_state.live_excel_error = status.get(
                 "error",
                 "Açıq Excel faylı tapılmadı. Zəhmət olmasa Microsoft Excel-də faylı açıb yenidən yoxlayın.",
             )
+            connect_status.update(label="Agent uğursuz oldu", state="error", expanded=False)
             return False
+        _on_step({"event": "tool_start", "name": "read_all_active_excel_sheets"})
         frame, all_sheets, info = read_all_active_excel_sheets(st.session_state.agent_traces)
+        sheets_loaded = frame is not None and bool(all_sheets)
+        _on_step({"event": "tool_finish", "name": "read_all_active_excel_sheets", "success": sheets_loaded})
+        connect_status.update(
+            label="Agent tamamlandı" if sheets_loaded else "Agent uğursuz oldu",
+            state="complete" if sheets_loaded else "error",
+            expanded=False,
+        )
+    st.session_state.live_excel_steps = connect_step_lines
     if frame is None or not all_sheets:
         st.session_state.live_excel_info = None
         st.session_state.live_excel_error = info.get("error", "Canlı Excel oxunmadı.")
@@ -656,13 +711,27 @@ def _connect_live_excel():
 
 
 def _connect_google_sheet():
-    with st.spinner("Google Sheet oxunur..."):
+    connect_step_lines = []
+    with st.status("Agent işləyir...", expanded=True) as connect_status:
+        def _on_step(event):
+            _write_agent_progress(connect_status, connect_step_lines, event)
+
+        _on_step({"event": "planning", "step_number": 1, "total_steps": 1})
+        _on_step({"event": "tool_start", "name": "read_google_sheet"})
         frame, info = read_google_sheet(
             st.session_state.get("google_sheet_url", ""),
             st.session_state.get("google_credentials_path", ""),
             None,
             st.session_state.agent_traces,
         )
+        sheet_loaded = frame is not None
+        _on_step({"event": "tool_finish", "name": "read_google_sheet", "success": sheet_loaded})
+        connect_status.update(
+            label="Agent tamamlandı" if sheet_loaded else "Agent uğursuz oldu",
+            state="complete" if sheet_loaded else "error",
+            expanded=False,
+        )
+    st.session_state.google_sheet_steps = connect_step_lines
     if frame is None:
         st.session_state.live_google_info = None
         st.session_state.live_google_error = info.get("error", "Google Sheet oxunmadı.")
@@ -1164,6 +1233,41 @@ def _render_chat_downloads(message, render_id, message_index):
             )
 
 
+def _pending_obsidian_request(payload, trace=None):
+    candidates = []
+    if isinstance(payload, dict) and payload.get("approval_required"):
+        candidates.append(payload)
+    for step in reversed(trace or []):
+        if step.get("name") == "save_to_obsidian":
+            candidates.append(step.get("arguments") or {})
+            break
+    for candidate in candidates:
+        title = str(candidate.get("title") or "").strip()
+        content = str(candidate.get("content") or "").strip()
+        if title and content:
+            return {"title": title, "content": content}
+    return None
+
+
+def _render_pending_obsidian_approval(message, render_id, message_index):
+    pending = message.get("pending_obsidian_note")
+    if not isinstance(pending, dict):
+        return
+    st.warning(f"Obsidian-da qeyd yaratmaq üçün təsdiq gözlənilir: {pending['title']}")
+    with st.expander("Qeyd məzmununa bax", expanded=False):
+        st.code(pending["content"], language="markdown")
+    if st.button(
+        "Approve & Save to Obsidian",
+        type="primary",
+        key=f"approve_obsidian_{render_id}_{message_index}",
+    ):
+        result = _save_approved_obsidian_note(message, pending)
+        if result.get("status") == "success":
+            st.rerun()
+        else:
+            st.error(f"Obsidian qeydi saxlanmadı: {result.get('error', 'Naməlum xəta')}")
+
+
 def _render_technical_audit(outputs, render_id):
     traces = st.session_state.agent_traces
     st.markdown("### Agent Trace & Observability")
@@ -1424,6 +1528,10 @@ def _export_current_obsidian_report(vault_path):
     markdown_content = _build_current_obsidian_markdown(outputs)
     filename = f"{st.session_state.get('session_dataset', 'BI_Report').rsplit('.', 1)[0]}_{datetime.now().strftime('%Y%m%d')}"
     filename = re.sub(r"[^A-Za-z0-9_-]+", "_", filename).strip("_") or "BI_Report"
+    return _save_obsidian_markdown(vault_path, filename, markdown_content)
+
+
+def _save_obsidian_markdown(vault_path, filename, markdown_content):
     result = save_report_via_mcp(vault_path, filename, markdown_content, st.session_state.agent_traces)
     if result.get("status") == "success":
         reported_path = result.get("path")
@@ -1447,21 +1555,36 @@ def _export_current_obsidian_report(vault_path):
     return result
 
 
+def _save_approved_obsidian_note(message, pending):
+    title = str(pending.get("title") or "").strip()
+    filename = re.sub(r"[^A-Za-z0-9_-]+", "_", title).strip("_") or "Obsidian_Note"
+    st.session_state.obsidian_result = None
+    result = _save_obsidian_markdown(
+        st.session_state.get("obsidian_vault_path", "./obsidian_vault"),
+        filename,
+        str(pending.get("content") or ""),
+    )
+    if result.get("status") == "success":
+        message.pop("pending_obsidian_note", None)
+        message["obsidian_saved_path"] = result["path"]
+        _save_session()
+    return result
+
+
 def _open_obsidian_report(path):
     saved_path = Path(path).expanduser().resolve(strict=True)
     if saved_path.suffix.lower() != ".md" or not saved_path.is_file():
         raise OSError("The saved Obsidian report is not a Markdown file.")
-    start_file = getattr(os, "startfile", None)
-    if not callable(start_file):
+    if not callable(getattr(os, "startfile", None)):
         raise OSError("Opening a desktop app from the browser is only supported on Windows.")
-    abs_path = str(saved_path)
+    abs_path = os.path.abspath(saved_path)
     obsidian_uri = f"obsidian://open?path={urllib.parse.quote(abs_path)}"
     try:
-        start_file(obsidian_uri)
-    except OSError as uri_error:
+        os.startfile(obsidian_uri)
+    except Exception as uri_error:
         try:
-            start_file(abs_path)
-        except OSError as file_error:
+            os.startfile(abs_path)
+        except Exception as file_error:
             raise OSError(
                 f"Could not open the Obsidian link ({uri_error}) or saved file ({file_error})."
             ) from file_error
@@ -1909,8 +2032,19 @@ def _render_prompt_creator_panel(data_path, local_file_path, llm_callable):
         key="prepare_generated_prompt",
         use_container_width=True,
     ):
-        columns = _active_dataset_columns(data_path, local_file_path)
-        with st.spinner("Prompt hazırlanır..."):
+        prompt_step_lines = []
+        with st.status("Agent işləyir...", expanded=True) as prompt_status:
+            _write_agent_progress(
+                prompt_status,
+                prompt_step_lines,
+                {"event": "planning", "step_number": 1, "total_steps": 1},
+            )
+            _write_agent_progress(
+                prompt_status,
+                prompt_step_lines,
+                {"event": "tool_start", "name": "prompt_optimization"},
+            )
+            columns = _active_dataset_columns(data_path, local_file_path)
             generated = generate_optimized_prompt(
                 draft,
                 columns,
@@ -1918,6 +2052,13 @@ def _render_prompt_creator_panel(data_path, local_file_path, llm_callable):
                 llm_callable=llm_callable,
                 trace_list=st.session_state.agent_traces,
             )
+            _write_agent_progress(
+                prompt_status,
+                prompt_step_lines,
+                {"event": "tool_finish", "name": "prompt_optimization", "success": True},
+            )
+            prompt_status.update(label="Agent tamamlandı", state="complete", expanded=False)
+        st.session_state.prompt_creator_steps = prompt_step_lines
         st.session_state.generated_prompt = generated
         st.rerun()
 
@@ -1928,6 +2069,12 @@ def _render_prompt_creator_panel(data_path, local_file_path, llm_callable):
     )
     st.session_state.generated_prompt = generated
     _render_copy_prompt_button(generated)
+
+    prompt_step_lines = st.session_state.get("prompt_creator_steps") or []
+    if prompt_step_lines:
+        with st.status("Agent addımları", state="complete", expanded=False) as prompt_step_status:
+            for line in prompt_step_lines:
+                prompt_step_status.write(line)
 
     send_column, clear_column = st.columns([1.35, 1])
     with send_column:
@@ -1952,6 +2099,7 @@ def _render_prompt_creator_panel(data_path, local_file_path, llm_callable):
     if clear_clicked:
         st.session_state.prompt_creator_draft = ""
         st.session_state.generated_prompt = ""
+        st.session_state.prompt_creator_steps = []
         st.rerun()
 
 
@@ -2115,13 +2263,25 @@ def _render_export_controls(is_google_mode, live_info, obsidian_vault):
             key="write_live_spreadsheet_confirm",
         ):
             write_result = None
-            with st.spinner("Canlı cədvələ yazılır..."):
+            write_step_lines = []
+            with st.status("Agent işləyir...", expanded=True) as write_status:
+                def _on_step(event):
+                    _write_agent_progress(write_status, write_step_lines, event)
+
+                _on_step({"event": "planning", "step_number": 1, "total_steps": 2})
+                _on_step({"event": "tool_start", "name": "read_cleaned_data"})
                 try:
                     cleaned_df, _ = _read_dataframe(DEFAULT_CLEANED)
+                    _on_step({"event": "tool_finish", "name": "read_cleaned_data", "success": True})
                 except Exception as exc:
+                    _on_step({"event": "tool_finish", "name": "read_cleaned_data", "success": False})
+                    write_status.update(label="Agent uğursuz oldu", state="error", expanded=False)
                     st.caption(f"Təmiz data oxunmadı: {exc}")
-                else:
+                    cleaned_df = None
+
+                if cleaned_df is not None:
                     if is_google_mode:
+                        _on_step({"event": "tool_start", "name": "write_df_to_google_sheet"})
                         write_result = write_df_to_google_sheet(
                             cleaned_df,
                             st.session_state.get("google_sheet_url", ""),
@@ -2129,9 +2289,22 @@ def _render_export_controls(is_google_mode, live_info, obsidian_vault):
                             "AI_Cleaned_Data",
                             st.session_state.agent_traces,
                         )
+                        write_success = bool(write_result and write_result.get("status") == "success")
+                        _on_step(
+                            {
+                                "event": "tool_finish",
+                                "name": "write_df_to_google_sheet",
+                                "success": write_success,
+                            }
+                        )
                     else:
+                        _on_step({"event": "tool_start", "name": "check_live_excel"})
                         confirm_status = check_live_excel(st.session_state.agent_traces)
-                        if not confirm_status.get("connected"):
+                        confirmed = bool(confirm_status.get("connected"))
+                        _on_step(
+                            {"event": "tool_finish", "name": "check_live_excel", "success": confirmed}
+                        )
+                        if not confirmed:
                             st.caption(
                                 confirm_status.get(
                                     "error",
@@ -2139,11 +2312,27 @@ def _render_export_controls(is_google_mode, live_info, obsidian_vault):
                                 )
                             )
                         else:
+                            _on_step({"event": "tool_start", "name": "write_df_to_new_live_sheet"})
                             write_result = write_df_to_new_live_sheet(
                                 cleaned_df,
                                 "AI_Cleaned_Data",
                                 st.session_state.agent_traces,
                             )
+                            write_success = bool(write_result and write_result.get("status") == "success")
+                            _on_step(
+                                {
+                                    "event": "tool_finish",
+                                    "name": "write_df_to_new_live_sheet",
+                                    "success": write_success,
+                                }
+                            )
+                    write_success = bool(write_result and write_result.get("status") == "success")
+                    write_status.update(
+                        label="Agent tamamlandı" if write_success else "Agent uğursuz oldu",
+                        state="complete" if write_success else "error",
+                        expanded=False,
+                    )
+            st.session_state.live_write_steps = write_step_lines
             if write_result and write_result.get("status") == "success":
                 success_message = (
                     "Google Sheets-də 'AI_Cleaned_Data' vərəqi yaradıldı və yeniləndi."
@@ -2206,11 +2395,20 @@ if isinstance(obsidian_result, dict) and obsidian_result.get("status") == "succe
     with success_column:
         st.success(f"✅ Obsidian-a yazıldı: {display_path}")
     with open_column:
-        if st.button("Obsidian-da Aç", key="open_saved_obsidian_report", use_container_width=True):
+        if st.button("Obsidian-da Aç", key="open_saved_obsidian_report", use_container_width=False):
             try:
                 _open_obsidian_report(saved_path)
             except OSError as exc:
                 st.error(f"Obsidian qeydi açıla bilmədi: {exc}")
+
+    if saved_path.suffix.lower() == ".md" and saved_path.is_file():
+        auto_open_key = f"obsidian_auto_opened:{saved_path}"
+        if not st.session_state.get(auto_open_key):
+            st.session_state[auto_open_key] = True
+            try:
+                _open_obsidian_report(saved_path)
+            except OSError as exc:
+                st.caption(f"Obsidian avtomatik açıla bilmədi: {exc}")
 elif isinstance(obsidian_result, dict) and obsidian_result.get("status") == "error":
     st.error(f"Obsidian-a yazmaq mümkün olmadı: {obsidian_result.get('error', 'Naməlum xəta')}")
 
@@ -2234,6 +2432,8 @@ with chat_tab:
                         st.image(image["bytes"], caption=image.get("name"), width=340)
                     if message_index == latest_assistant_index:
                         _render_chat_downloads(message, render_id, message_index)
+                    if message["role"] == "assistant":
+                        _render_pending_obsidian_approval(message, render_id, message_index)
                     if message["role"] == "assistant" and message.get("agent_steps"):
                         with st.status("Agent addımları", state="complete", expanded=False) as step_status:
                             for line in message["agent_steps"]:
@@ -2391,6 +2591,9 @@ with audit_tab:
 def _append_assistant(answer, payload=None, trace=None, agent_steps=None):
     outputs = _collect_outputs(payload, trace)
     message = {"role": "assistant", "content": answer, "outputs": outputs}
+    pending_note = _pending_obsidian_request(payload, trace)
+    if pending_note:
+        message["pending_obsidian_note"] = pending_note
     if agent_steps:
         message["agent_steps"] = agent_steps
     st.session_state.messages.append(message)
@@ -2426,43 +2629,6 @@ def _append_user_message_once(content, images=None):
     return True
 
 
-def _agent_progress_label(event):
-    name = str(event.get("name") or "agent")
-    tool_labels = {
-        "profile_and_clean_data": "məlumatın profillənməsi",
-        "analyze_kpis_and_anomalies": "KPI və anomaliyaların hesablanması",
-        "generate_bi_outputs": "qrafik və hesabatların yaradılması",
-        "query_dataframe": "məlumat sorğusu",
-        "run_python_analysis": "xüsusi təhlil",
-    }
-    if name == "load_skill":
-        return f"təlimat: {event.get('skill_name') or 'iş addımı'}"
-    if name == "profile_and_clean_data":
-        return "məlumatın profillənməsi" if event.get("mode") == "profile" else "məlumatın təmizlənməsi"
-    return tool_labels.get(name, name)
-
-
-def _write_agent_progress(status_container, step_lines, event):
-    event_type = event.get("event")
-    if event_type == "planning":
-        line = f"🧭 Addım planlaşdırılır ({event.get('step_number')}/{event.get('total_steps')})"
-    elif event_type == "planned":
-        line = f"📋 Planlaşdırıldı: {_agent_progress_label(event)}"
-    elif event_type == "tool_start":
-        line = f"🔧 Alət çağırılır: {_agent_progress_label(event)}"
-    elif event_type == "tool_finish":
-        icon = "✅" if event.get("success") else "⚠️"
-        line = f"{icon} Tamamlandı: {_agent_progress_label(event)}" if event.get("success") else f"{icon} Alət uğursuz oldu: {_agent_progress_label(event)}"
-    elif event_type == "failed":
-        line = "⚠️ Agent sorğunu tamamlaya bilmədi"
-    elif event_type == "complete":
-        line = "✅ Agent cavabı hazırdır"
-    else:
-        return
-    step_lines.append(line)
-    status_container.write(line)
-
-
 def _append_backend_trace(entry, provider_mode):
     action_name = str(entry.get("name") or entry.get("type") or "agent_step")
     if entry.get("type") == "tool_call":
@@ -2496,10 +2662,22 @@ if not halt_workflow and chat_submitted and chat_images:
     transport = _provider_transport(provider_mode, custom_provider)
     payload = None
     trace = None
+    chat_step_lines = []
 
     if local_file_path.strip():
+        image_step_status = None
         try:
-            with st.spinner("Şəkildəki tapşırıq oxunur..."):
+            with st.status("Agent işləyir...", expanded=True) as image_step_status:
+                _write_agent_progress(
+                    image_step_status,
+                    chat_step_lines,
+                    {"event": "planning", "step_number": 1, "total_steps": 1},
+                )
+                _write_agent_progress(
+                    image_step_status,
+                    chat_step_lines,
+                    {"event": "tool_start", "name": "extract_task_instructions_from_image"},
+                )
                 extracted_instructions = "\n\n".join(
                     extract_task_instructions_from_image(
                         image["bytes"],
@@ -2510,14 +2688,32 @@ if not halt_workflow and chat_submitted and chat_images:
                     )
                     for image in chat_images
                 )
-            instruction = extracted_instructions
-            if user_message != "Bu şəkli təhlil et və nəticəni izah et.":
-                instruction = f"{instruction}\n\nƏlavə təlimat: {user_message}"
-            st.session_state.session_dataset = Path(local_file_path).name
-            if _check_stop("HITL şəkil planı"):
-                st.rerun()
-            _prepare_file_action_plan(local_file_path, instruction)
-            if st.session_state.get("pending_action_plan"):
+                _write_agent_progress(
+                    image_step_status,
+                    chat_step_lines,
+                    {"event": "tool_finish", "name": "extract_task_instructions_from_image", "success": True},
+                )
+                instruction = extracted_instructions
+                if user_message != "Bu şəkli təhlil et və nəticəni izah et.":
+                    instruction = f"{instruction}\n\nƏlavə təlimat: {user_message}"
+                st.session_state.session_dataset = Path(local_file_path).name
+                if _check_stop("HITL şəkil planı"):
+                    image_step_status.update(label="Agent dayandırıldı", state="complete", expanded=False)
+                    st.rerun()
+                _write_agent_progress(
+                    image_step_status,
+                    chat_step_lines,
+                    {"event": "tool_start", "name": "prepare_file_action_plan"},
+                )
+                _prepare_file_action_plan(local_file_path, instruction)
+                plan_success = bool(st.session_state.get("pending_action_plan"))
+                _write_agent_progress(
+                    image_step_status,
+                    chat_step_lines,
+                    {"event": "tool_finish", "name": "prepare_file_action_plan", "success": plan_success},
+                )
+                image_step_status.update(label="Agent tamamlandı", state="complete", expanded=False)
+            if plan_success:
                 answer = (
                     "Şəkildəki tələblər çıxarıldı və lokal fayl üçün təsdiq planına ötürüldü. "
                     "Davam etmək üçün planı nəzərdən keçirib təsdiqləyin."
@@ -2531,24 +2727,37 @@ if not halt_workflow and chat_submitted and chat_images:
                 image_status = "ERROR"
                 image_details = answer
         except Exception as exc:
+            if image_step_status is not None:
+                _write_agent_progress(
+                    image_step_status,
+                    chat_step_lines,
+                    {"event": "tool_finish", "name": "extract_task_instructions_from_image", "success": False},
+                )
+                image_step_status.update(label="Agent uğursuz oldu", state="error", expanded=False)
             answer = f"Şəkildəki tapşırığı emal etmək mümkün olmadı: {exc}"
             image_status = "ERROR"
             image_details = f"{type(exc).__name__}: {exc}"
     elif provider_ready:
         if _check_stop("şəkil LLM çağırışı"):
             st.rerun()
-        with st.spinner("Şəkil təhlil edilir..."):
-                answer, payload, trace = run_chat_request(
-                    _with_multisheet_context(user_message),
-                    _active_chat_data_path(),
-                    model_name=model_name,
-                    provider_mode=provider_mode,
-                    api_key=provider_api_key,
-                    custom_provider=custom_provider,
-                    conversation_history=conversation_history,
-                    images=chat_images,
+        with st.status("Agent işləyir...", expanded=True) as chat_status:
+            answer, payload, trace = run_chat_request(
+                _with_multisheet_context(user_message),
+                _active_chat_data_path(),
+                model_name=model_name,
+                provider_mode=provider_mode,
+                api_key=provider_api_key,
+                custom_provider=custom_provider,
+                conversation_history=conversation_history,
+                images=chat_images,
                 trace_callback=lambda entry: _append_backend_trace(entry, provider_mode),
+                on_step=lambda event: _write_agent_progress(
+                    chat_status,
+                    chat_step_lines,
+                    event,
+                ),
             )
+            chat_status.update(label="Agent tamamlandı", state="complete", expanded=False)
         if answer.startswith("Bu Ollama modeli şəkil təhlilini dəstəkləmir"):
             image_status = "SKIPPED"
         elif answer.startswith(("## Chat xətası", "Bu OpenRouter modelində şəkil emalı alınmadı")):
@@ -2573,7 +2782,7 @@ if not halt_workflow and chat_submitted and chat_images:
         (time.perf_counter() - image_started) * 1000,
         image_details,
     )
-    _append_assistant(answer, payload, trace)
+    _append_assistant(answer, payload, trace, agent_steps=chat_step_lines)
     st.rerun()
 
 if not halt_workflow and prompt and local_file_path.strip() and looks_like_file_action_request(prompt):
@@ -2595,8 +2804,19 @@ if not halt_workflow and (execute_clicked or (chat_submitted and prompt)):
         st.error(provider_issue or "Provayder hazır deyil.")
     else:
         extracted_instructions = None
+        image_step_lines = []
         if execute_clicked and uploaded_image is not None:
-            with st.spinner("Tapşırıq şəkli oxunur..."):
+            with st.status("Agent işləyir...", expanded=True) as image_status:
+                _write_agent_progress(
+                    image_status,
+                    image_step_lines,
+                    {"event": "planning", "step_number": 1, "total_steps": 1},
+                )
+                _write_agent_progress(
+                    image_status,
+                    image_step_lines,
+                    {"event": "tool_start", "name": "extract_task_instructions_from_image"},
+                )
                 try:
                     extracted_instructions = extract_task_instructions_from_image(
                         uploaded_image.getvalue(),
@@ -2605,7 +2825,19 @@ if not halt_workflow and (execute_clicked or (chat_submitted and prompt)):
                         api_key=provider_api_key,
                         custom_provider=custom_provider,
                     )
+                    _write_agent_progress(
+                        image_status,
+                        image_step_lines,
+                        {"event": "tool_finish", "name": "extract_task_instructions_from_image", "success": True},
+                    )
+                    image_status.update(label="Agent tamamlandı", state="complete", expanded=False)
                 except Exception as exc:
+                    _write_agent_progress(
+                        image_status,
+                        image_step_lines,
+                        {"event": "tool_finish", "name": "extract_task_instructions_from_image", "success": False},
+                    )
+                    image_status.update(label="Agent uğursuz oldu", state="error", expanded=False)
                     st.error(f"Şəkil tapşırığı oxunmadı: {exc}")
 
         user_message = extracted_instructions or prompt or DEFAULT_TASK
@@ -2627,7 +2859,7 @@ if not halt_workflow and (execute_clicked or (chat_submitted and prompt)):
         if run_full_analysis:
             if _check_stop("dataset və LLM iş axını"):
                 st.rerun()
-            agent_step_lines = []
+            agent_step_lines = list(image_step_lines)
             with st.status("Agent işləyir...", expanded=True) as agent_status:
                 with trace_step(st.session_state.agent_traces, "Orchestrator", "dataset_load_and_clean", "Python_Sandbox") as dataset_event:
                     dataset_event["details"] = f"Dataset: {st.session_state.get('active_dataset_name') or Path(data_path).name}"
@@ -2705,7 +2937,8 @@ if not halt_workflow and (execute_clicked or (chat_submitted and prompt)):
         else:
             if _check_stop("çat LLM çağırışı"):
                 st.rerun()
-            with st.spinner("Agent cavab hazırlayır..."):
+            chat_step_lines = list(image_step_lines)
+            with st.status("Agent işləyir...", expanded=True) as chat_status:
                 answer, payload, trace = run_chat_request(
                     _with_multisheet_context(user_message),
                     _active_chat_data_path(),
@@ -2715,6 +2948,12 @@ if not halt_workflow and (execute_clicked or (chat_submitted and prompt)):
                     custom_provider=custom_provider,
                     conversation_history=conversation_history,
                     trace_callback=lambda entry: _append_backend_trace(entry, provider_mode),
+                    on_step=lambda event: _write_agent_progress(
+                        chat_status,
+                        chat_step_lines,
+                        event,
+                    ),
                 )
-            _append_assistant(answer, payload, trace)
+                chat_status.update(label="Agent tamamlandı", state="complete", expanded=False)
+            _append_assistant(answer, payload, trace, agent_steps=chat_step_lines)
         st.rerun()
