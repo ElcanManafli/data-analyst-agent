@@ -690,10 +690,15 @@ def run_bi_agent(
     custom_provider=None,
     extra_instructions=None,
     conversation_history=None,
+    on_step=None,
 ):
     trace = []
     state = _new_state()
     source_path = str(file_path or "data/dirty_sales.csv").replace("\\", "/")
+
+    def _notify_step(event, **details):
+        if callable(on_step):
+            on_step({"event": event, **details})
 
     def _record(entry):
         trace.append(entry)
@@ -719,6 +724,7 @@ def run_bi_agent(
             "arguments": {"provider_mode": provider_mode},
             "result_preview": _preview(message),
         })
+        _notify_step("failed", name="provider_configuration")
         return message, trace
 
     pending_models = list(dict.fromkeys([provider["model"]] + list(provider.get("fallback_models") or [])))
@@ -746,6 +752,7 @@ def run_bi_agent(
     ]
 
     for iteration in range(1, max(1, int(max_iterations)) + 1):
+        _notify_step("planning", step_number=iteration, total_steps=max(1, int(max_iterations)))
         request = {"model": provider["model"], "messages": messages, "temperature": 0.1}
         if not force_text:
             request["tools"] = TOOL_SCHEMAS
@@ -778,6 +785,7 @@ def run_bi_agent(
                 "arguments": {},
                 "result_preview": _preview(message),
             })
+            _notify_step("failed", name="connection_error")
             return message, trace
 
         message = response.choices[0].message
@@ -791,6 +799,7 @@ def run_bi_agent(
                 "arguments": {},
                 "result_preview": _preview(final_answer),
             })
+            _notify_step("complete", name="assistant")
             return final_answer, trace
 
         serialized_calls = []
@@ -812,6 +821,14 @@ def run_bi_agent(
         for call_index, call in enumerate(tool_calls):
             tool_name = call.function.name
             arguments = _normalize_arguments(_decode_arguments(call.function.arguments), tool_name)
+            step_details = {
+                "name": tool_name,
+                "mode": arguments.get("mode"),
+                "skill_name": arguments.get("skill_name"),
+                "step_number": iteration,
+            }
+            _notify_step("planned", **step_details)
+            _notify_step("tool_start", **step_details)
             signature = json.dumps({"name": tool_name, "arguments": arguments}, sort_keys=True, ensure_ascii=False)
             repeats = state["signatures"].get(signature, 0) + 1
             state["signatures"][signature] = repeats
@@ -840,6 +857,11 @@ def run_bi_agent(
                 parsed_result = json.loads(result)
             except (ValueError, TypeError):
                 pass
+            _notify_step(
+                "tool_finish",
+                success=_succeeded(tool_name, result),
+                **step_details,
+            )
             if _succeeded(tool_name, result):
                 if tool_name == "load_skill":
                     state["loaded_skills"].add(arguments.get("skill_name", ""))
@@ -896,6 +918,7 @@ def run_bi_agent(
                     "arguments": {},
                     "result_preview": _preview(final_answer),
                 })
+                _notify_step("complete", name="assistant")
                 return final_answer, trace
             state["finalize_retries"] += 1
             force_text = True
@@ -912,6 +935,7 @@ def run_bi_agent(
         "arguments": {},
         "result_preview": _preview(final_answer),
     })
+    _notify_step("complete", name="assistant")
     return final_answer, trace
 
 

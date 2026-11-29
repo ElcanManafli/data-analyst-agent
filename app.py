@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import html
 import inspect
@@ -7,6 +8,7 @@ import os
 import re
 import tempfile
 import time
+import urllib.parse
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1104,6 +1106,64 @@ def _render_trace(outputs, render_id):
             st.code(str(step.get("result_preview", "")), language="markdown")
 
 
+def _render_chat_downloads(message, render_id, message_index):
+    if not isinstance(message.get("outputs"), dict):
+        return
+    has_cleaned_data = DEFAULT_CLEANED.is_file()
+    has_audit_log = AUDIT_LOG_PATH.is_file()
+    if not has_cleaned_data and not has_audit_log:
+        return
+
+    column_count = (2 if has_cleaned_data else 0) + (1 if has_audit_log else 0)
+    columns = st.columns(column_count)
+    column_index = 0
+    if has_cleaned_data:
+        try:
+            cleaned_csv = DEFAULT_CLEANED.read_bytes()
+        except OSError as exc:
+            columns[column_index].error(f"Təmiz CSV oxunmadı: {exc}")
+        else:
+            columns[column_index].download_button(
+                "Təmiz Datanı Endir (CSV)",
+                data=cleaned_csv,
+                file_name="cleaned_data.csv",
+                mime="text/csv",
+                key=f"chat_cleaned_csv_{render_id}_{message_index}",
+                use_container_width=True,
+            )
+        column_index += 1
+        try:
+            cleaned, _ = _read_dataframe(DEFAULT_CLEANED)
+            workbook = io.BytesIO()
+            with pd.ExcelWriter(workbook, engine="openpyxl") as writer:
+                cleaned.to_excel(writer, sheet_name="Cleaned_Data", index=False)
+            columns[column_index].download_button(
+                "Təmiz Datanı Endir (XLSX)",
+                data=workbook.getvalue(),
+                file_name="cleaned_data.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key=f"chat_cleaned_xlsx_{render_id}_{message_index}",
+                use_container_width=True,
+            )
+        except (ImportError, OSError, ValueError, KeyError, pd.errors.ParserError) as exc:
+            columns[column_index].error(f"Təmiz data XLSX formatında hazırlana bilmədi: {exc}")
+        column_index += 1
+    if has_audit_log:
+        try:
+            audit_csv = AUDIT_LOG_PATH.read_bytes()
+        except OSError as exc:
+            columns[column_index].error(f"Audit Log oxunmadı: {exc}")
+        else:
+            columns[column_index].download_button(
+                "Audit Log-u Endir (CSV)",
+                data=audit_csv,
+                file_name="audit_log.csv",
+                mime="text/csv",
+                key=f"chat_audit_csv_{render_id}_{message_index}",
+                use_container_width=True,
+            )
+
+
 def _render_technical_audit(outputs, render_id):
     traces = st.session_state.agent_traces
     st.markdown("### Agent Trace & Observability")
@@ -1357,15 +1417,54 @@ def _build_current_obsidian_markdown(outputs):
 
 
 def _export_current_obsidian_report(vault_path):
+    st.session_state.obsidian_result = None
     outputs = _latest_outputs()
     if not _has_real_outputs(outputs) or st.session_state.excel_report_bytes is None:
-        return
+        return None
     markdown_content = _build_current_obsidian_markdown(outputs)
     filename = f"{st.session_state.get('session_dataset', 'BI_Report').rsplit('.', 1)[0]}_{datetime.now().strftime('%Y%m%d')}"
     filename = re.sub(r"[^A-Za-z0-9_-]+", "_", filename).strip("_") or "BI_Report"
     result = save_report_via_mcp(vault_path, filename, markdown_content, st.session_state.agent_traces)
+    if result.get("status") == "success":
+        reported_path = result.get("path")
+        try:
+            saved_path = Path(str(reported_path or "")).expanduser()
+            if not saved_path.is_absolute():
+                saved_path = Path(vault_path).expanduser() / saved_path
+            saved_path = saved_path.resolve(strict=True)
+            if saved_path.suffix.lower() != ".md" or not saved_path.is_file():
+                raise OSError("Saved Markdown report was not found.")
+            result["path"] = str(saved_path)
+        except (OSError, RuntimeError) as exc:
+            result = {
+                **result,
+                "status": "error",
+                "path": None,
+                "error": f"Obsidian write could not be verified: {exc}",
+            }
     st.session_state.obsidian_markdown = markdown_content
     st.session_state.obsidian_result = result
+    return result
+
+
+def _open_obsidian_report(path):
+    saved_path = Path(path).expanduser().resolve(strict=True)
+    if saved_path.suffix.lower() != ".md" or not saved_path.is_file():
+        raise OSError("The saved Obsidian report is not a Markdown file.")
+    start_file = getattr(os, "startfile", None)
+    if not callable(start_file):
+        raise OSError("Opening a desktop app from the browser is only supported on Windows.")
+    abs_path = str(saved_path)
+    obsidian_uri = f"obsidian://open?path={urllib.parse.quote(abs_path)}"
+    try:
+        start_file(obsidian_uri)
+    except OSError as uri_error:
+        try:
+            start_file(abs_path)
+        except OSError as file_error:
+            raise OSError(
+                f"Could not open the Obsidian link ({uri_error}) or saved file ({file_error})."
+            ) from file_error
 
 
 def _prepare_file_action_plan(file_path, instruction):
@@ -1698,6 +1797,7 @@ with st.sidebar:
             key="obsidian_auto_export",
         )
         if st.button("Vault qeydlərini göstər", use_container_width=True, key="obsidian_list_notes"):
+            st.session_state.obsidian_result = None
             st.session_state.obsidian_notes = list_vault_notes_via_mcp(
                 obsidian_vault,
                 st.session_state.agent_traces,
@@ -2095,18 +2195,49 @@ chat_tab, summary_tab, prompt_tab, audit_tab = st.tabs(
 )
 latest_outputs = _latest_outputs()
 render_id = st.session_state.session_id
+obsidian_result = st.session_state.obsidian_result
+if isinstance(obsidian_result, dict) and obsidian_result.get("status") == "success":
+    saved_path = Path(obsidian_result["path"])
+    try:
+        display_path = saved_path.resolve().relative_to(PROJECT_ROOT).as_posix()
+    except (ValueError, OSError):
+        display_path = saved_path.as_posix()
+    success_column, open_column = st.columns([4, 1])
+    with success_column:
+        st.success(f"✅ Obsidian-a yazıldı: {display_path}")
+    with open_column:
+        if st.button("Obsidian-da Aç", key="open_saved_obsidian_report", use_container_width=True):
+            try:
+                _open_obsidian_report(saved_path)
+            except OSError as exc:
+                st.error(f"Obsidian qeydi açıla bilmədi: {exc}")
+elif isinstance(obsidian_result, dict) and obsidian_result.get("status") == "error":
+    st.error(f"Obsidian-a yazmaq mümkün olmadı: {obsidian_result.get('error', 'Naməlum xəta')}")
 
 with chat_tab:
     _render_dataset_preview()
 
     if st.session_state.messages:
         st.markdown('<div class="chat-heading">Söhbət</div>', unsafe_allow_html=True)
+        latest_assistant_index = max(
+            (
+                index for index, item in enumerate(st.session_state.messages)
+                if item.get("role") == "assistant"
+            ),
+            default=-1,
+        )
         with st.container():
-            for message in st.session_state.messages:
+            for message_index, message in enumerate(st.session_state.messages):
                 with st.chat_message(message["role"]):
                     st.markdown(message.get("content", ""))
                     for image in message.get("images", []):
                         st.image(image["bytes"], caption=image.get("name"), width=340)
+                    if message_index == latest_assistant_index:
+                        _render_chat_downloads(message, render_id, message_index)
+                    if message["role"] == "assistant" and message.get("agent_steps"):
+                        with st.status("Agent addımları", state="complete", expanded=False) as step_status:
+                            for line in message["agent_steps"]:
+                                step_status.write(line)
     else:
         _render_welcome_state()
 
@@ -2221,10 +2352,6 @@ with chat_tab:
     st.session_state.workflow_halted = halt_workflow
 
 with summary_tab:
-    obsidian_result = st.session_state.obsidian_result
-    if isinstance(obsidian_result, dict) and obsidian_result.get("status") == "success":
-        st.success(f"Obsidian qeydi saxlanıldı: {obsidian_result.get('path', '')}")
-
     if _has_real_outputs(latest_outputs):
         st.markdown('<div class="section-label">Əsas göstəricilər</div>', unsafe_allow_html=True)
     _render_kpis(latest_outputs)
@@ -2261,11 +2388,79 @@ with audit_tab:
         _render_technical_audit(latest_outputs, render_id)
 
 
-def _append_assistant(answer, payload=None, trace=None):
+def _append_assistant(answer, payload=None, trace=None, agent_steps=None):
     outputs = _collect_outputs(payload, trace)
-    st.session_state.messages.append({"role": "assistant", "content": answer, "outputs": outputs})
+    message = {"role": "assistant", "content": answer, "outputs": outputs}
+    if agent_steps:
+        message["agent_steps"] = agent_steps
+    st.session_state.messages.append(message)
     st.session_state.session_title = _session_title(st.session_state.messages)
     _save_session()
+    return message
+
+
+def _is_duplicate_pending_user_message(content, images=None):
+    messages = st.session_state.messages
+    if not messages:
+        return False
+    previous = messages[-1]
+    if previous.get("role") != "user" or previous.get("content") != content:
+        return False
+    previous_images = previous.get("images", [])
+    if images is None:
+        return not previous_images
+    return len(previous_images) == len(images) and all(
+        old.get("name") == new.get("name") and old.get("bytes") == new.get("bytes")
+        for old, new in zip(previous_images, images)
+    )
+
+
+def _append_user_message_once(content, images=None):
+    if _is_duplicate_pending_user_message(content, images):
+        return False
+    message = {"role": "user", "content": content}
+    if images:
+        message["images"] = images
+    st.session_state.messages.append(message)
+    st.session_state.session_title = _session_title(st.session_state.messages)
+    return True
+
+
+def _agent_progress_label(event):
+    name = str(event.get("name") or "agent")
+    tool_labels = {
+        "profile_and_clean_data": "məlumatın profillənməsi",
+        "analyze_kpis_and_anomalies": "KPI və anomaliyaların hesablanması",
+        "generate_bi_outputs": "qrafik və hesabatların yaradılması",
+        "query_dataframe": "məlumat sorğusu",
+        "run_python_analysis": "xüsusi təhlil",
+    }
+    if name == "load_skill":
+        return f"təlimat: {event.get('skill_name') or 'iş addımı'}"
+    if name == "profile_and_clean_data":
+        return "məlumatın profillənməsi" if event.get("mode") == "profile" else "məlumatın təmizlənməsi"
+    return tool_labels.get(name, name)
+
+
+def _write_agent_progress(status_container, step_lines, event):
+    event_type = event.get("event")
+    if event_type == "planning":
+        line = f"🧭 Addım planlaşdırılır ({event.get('step_number')}/{event.get('total_steps')})"
+    elif event_type == "planned":
+        line = f"📋 Planlaşdırıldı: {_agent_progress_label(event)}"
+    elif event_type == "tool_start":
+        line = f"🔧 Alət çağırılır: {_agent_progress_label(event)}"
+    elif event_type == "tool_finish":
+        icon = "✅" if event.get("success") else "⚠️"
+        line = f"{icon} Tamamlandı: {_agent_progress_label(event)}" if event.get("success") else f"{icon} Alət uğursuz oldu: {_agent_progress_label(event)}"
+    elif event_type == "failed":
+        line = "⚠️ Agent sorğunu tamamlaya bilmədi"
+    elif event_type == "complete":
+        line = "✅ Agent cavabı hazırdır"
+    else:
+        return
+    step_lines.append(line)
+    status_container.write(line)
 
 
 def _append_backend_trace(entry, provider_mode):
@@ -2292,11 +2487,10 @@ if not halt_workflow and chat_submitted and chat_images:
         st.rerun()
     user_message = str(prompt or "").strip() or "Bu şəkli təhlil et və nəticəni izah et."
     conversation_history = list(st.session_state.messages)
-    st.session_state.messages.append({
-        "role": "user",
-        "content": user_message,
-        "images": chat_images,
-    })
+    if _is_duplicate_pending_user_message(user_message, chat_images):
+        conversation_history = conversation_history[:-1]
+    else:
+        _append_user_message_once(user_message, chat_images)
     st.session_state.session_title = _session_title(st.session_state.messages)
     image_started = time.perf_counter()
     transport = _provider_transport(provider_mode, custom_provider)
@@ -2385,7 +2579,7 @@ if not halt_workflow and chat_submitted and chat_images:
 if not halt_workflow and prompt and local_file_path.strip() and looks_like_file_action_request(prompt):
     if _check_stop("HITL plan hazırlanması"):
         st.rerun()
-    st.session_state.messages.append({"role": "user", "content": prompt})
+    _append_user_message_once(prompt)
     st.session_state.session_title = _session_title(st.session_state.messages)
     st.session_state.session_dataset = Path(local_file_path).name
     _save_session()
@@ -2419,18 +2613,22 @@ if not halt_workflow and (execute_clicked or (chat_submitted and prompt)):
             part for part in (extracted_instructions, multisheet_context) if part
         ) or None
         conversation_history = list(st.session_state.messages)
+        if _is_duplicate_pending_user_message(user_message):
+            conversation_history = conversation_history[:-1]
+        else:
+            _append_user_message_once(user_message)
         has_prior_analysis = any(
             item.get("role") == "assistant" and item.get("outputs")
             for item in conversation_history
         )
         run_full_analysis = bool(execute_clicked or not has_prior_analysis or not DEFAULT_CLEANED.exists())
-        st.session_state.messages.append({"role": "user", "content": user_message})
         st.session_state.session_dataset = st.session_state.get("active_dataset_name") or Path(data_path).name
 
         if run_full_analysis:
             if _check_stop("dataset və LLM iş axını"):
                 st.rerun()
-            with st.spinner("BI təhlili aparılır..."):
+            agent_step_lines = []
+            with st.status("Agent işləyir...", expanded=True) as agent_status:
                 with trace_step(st.session_state.agent_traces, "Orchestrator", "dataset_load_and_clean", "Python_Sandbox") as dataset_event:
                     dataset_event["details"] = f"Dataset: {st.session_state.get('active_dataset_name') or Path(data_path).name}"
                     with trace_step(
@@ -2450,27 +2648,60 @@ if not halt_workflow and (execute_clicked or (chat_submitted and prompt)):
                             extra_instructions=combined_instructions,
                             conversation_history=conversation_history,
                             trace_callback=lambda entry: _append_backend_trace(entry, provider_mode),
+                            on_step=lambda event: _write_agent_progress(
+                                agent_status,
+                                agent_step_lines,
+                                event,
+                            ),
                         )
-            _append_assistant(answer, None, trace)
-            if _check_stop("Excel hesabatı"):
-                st.rerun()
-            if EXCEL_REPORT_PATH.exists() and _has_real_outputs(_latest_outputs()):
-                with trace_step(st.session_state.agent_traces, "BI_Data_Agent", "excel_generation", "Python_Sandbox") as excel_event:
-                    st.session_state.excel_report_bytes = EXCEL_REPORT_PATH.read_bytes()
-                    excel_event["details"] = f"Excel hazırdır: {EXCEL_REPORT_PATH.name}"
-                if st.session_state.obsidian_auto_export:
-                    if _check_stop("Obsidian MCP yazması"):
-                        st.rerun()
-                    with trace_step(st.session_state.agent_traces, "Obsidian_MCP_Agent", "obsidian_export", "MCP_STDIO") as obsidian_event:
-                        _export_current_obsidian_report(st.session_state.get("obsidian_vault_path", "./obsidian_vault"))
-                        result = st.session_state.obsidian_result or {}
-                        transport = result.get("transport", "LOCAL_FALLBACK")
-                        obsidian_event["transport"] = transport
-                        if result.get("status") == "success":
-                            obsidian_event["details"] = f"Obsidian qeydi: {result.get('path', '')}"
-                        else:
-                            obsidian_event["status"] = "ERROR"
-                            obsidian_event["details"] = result.get("error") or "Obsidian ixracı uğursuz oldu"
+                _append_assistant(answer, None, trace, agent_steps=agent_step_lines)
+                if _check_stop("Excel hesabatı"):
+                    agent_status.update(label="Agent dayandırıldı", state="complete", expanded=False)
+                    st.rerun()
+                if EXCEL_REPORT_PATH.exists() and _has_real_outputs(_latest_outputs()):
+                    _write_agent_progress(
+                        agent_status,
+                        agent_step_lines,
+                        {"event": "tool_start", "name": "excel_generation"},
+                    )
+                    with trace_step(st.session_state.agent_traces, "BI_Data_Agent", "excel_generation", "Python_Sandbox") as excel_event:
+                        st.session_state.excel_report_bytes = EXCEL_REPORT_PATH.read_bytes()
+                        excel_event["details"] = f"Excel hazırdır: {EXCEL_REPORT_PATH.name}"
+                    _write_agent_progress(
+                        agent_status,
+                        agent_step_lines,
+                        {"event": "tool_finish", "name": "excel_generation", "success": True},
+                    )
+                    if st.session_state.obsidian_auto_export:
+                        if _check_stop("Obsidian MCP yazması"):
+                            agent_status.update(label="Agent dayandırıldı", state="complete", expanded=False)
+                            st.rerun()
+                        _write_agent_progress(
+                            agent_status,
+                            agent_step_lines,
+                            {"event": "tool_start", "name": "obsidian_export"},
+                        )
+                        with trace_step(st.session_state.agent_traces, "Obsidian_MCP_Agent", "obsidian_export", "MCP_STDIO") as obsidian_event:
+                            _export_current_obsidian_report(st.session_state.get("obsidian_vault_path", "./obsidian_vault"))
+                            result = st.session_state.obsidian_result or {}
+                            transport = result.get("transport", "LOCAL_FALLBACK")
+                            obsidian_event["transport"] = transport
+                            if result.get("status") == "success":
+                                obsidian_event["details"] = f"Obsidian qeydi: {result.get('path', '')}"
+                            else:
+                                obsidian_event["status"] = "ERROR"
+                                obsidian_event["details"] = result.get("error") or "Obsidian ixracı uğursuz oldu"
+                        _write_agent_progress(
+                            agent_status,
+                            agent_step_lines,
+                            {
+                                "event": "tool_finish",
+                                "name": "obsidian_export",
+                                "success": result.get("status") == "success",
+                            },
+                        )
+                agent_status.update(label="Agent tamamlandı", state="complete", expanded=False)
+                _save_session()
         else:
             if _check_stop("çat LLM çağırışı"):
                 st.rerun()
