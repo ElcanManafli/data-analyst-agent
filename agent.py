@@ -1,0 +1,1389 @@
+import ast
+import base64
+import json
+import os
+from pathlib import Path
+
+import requests
+from dotenv import load_dotenv
+from openai import OpenAI
+
+from tools import TOOL_FUNCTIONS, TOOL_SCHEMAS, get_workbook_context
+
+OLLAMA_BASE_URL = "http://localhost:11434/v1"
+OLLAMA_HEALTH_URL = "http://localhost:11434"
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+GEMINI_MODEL_CANDIDATES = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-3-flash-preview",
+]
+GEMINI_MODEL = GEMINI_MODEL_CANDIDATES[0]
+
+PROVIDER_LOCAL = "Local Ollama (Offline - Default)"
+PROVIDER_ENV_GEMINI = "Built-in Gemini API (.env)"
+PROVIDER_BYOK = "Custom User API Key (BYOK)"
+PROVIDER_MODES = [PROVIDER_LOCAL, PROVIDER_ENV_GEMINI, PROVIDER_BYOK]
+PROJECT_ROOT = Path(__file__).resolve().parent
+MAX_CONVERSATION_TURNS = 8
+
+DEFAULT_TASK = (
+    "Bu dataset-in bütün sətirlərini qoruyaraq profilini çıxar və formatları standartlaşdır; "
+    "rəqəm sütunları üzrə KPI-ları, əsas göstəricidəki anomaliyaları və qrafikləri təhlil et, "
+    "qısa Azərbaycan dilində icra xülasəsi hazırla."
+)
+
+SYSTEM_PROMPT = """Sən Avtonom Məlumat və BI Analitiki agentsən. Yerli Ollama seçildikdə məlumatlar bu kompüterdə qalır; istifadəçi bulud provayderi seçərsə, dataset həmin provayderə göndərilə bilər. Heç vaxt API açarı istəmə, göstərmə və ya jurnala yazma.
+
+Tapşırığın: cədvəl dataset-ini profilləşdirmək, bütün ilkin sətirləri qorumaq, aşkarlanan rəqəm/tarix/mətn formatlarını standartlaşdırmaq, mümkün problemləri audit etmək, schema-agnostic KPI-lar və statistik anomaliyalar hesablamaq, uyğun qrafiklər və icraçı hesabatı hazırlamaq.
+
+ƏLÇATAN SKILL-lər (mərhələli açıqlama — yalnız ad və birsətirlik təsvir):
+- data-profiling: Schema, sütun tipləri, boşluqlar, dublikatlar və xülasə statistikalarını yoxla.
+- power-query-clean: Bütün sətirləri saxla, formatları standartlaşdır, Audit Flag və dəyişiklik jurnalı yarat.
+- kpi-anomaly: Bütün rəqəm sütunları üzrə KPI hesabla və Z-score/IQR ilə kənar göstəriciləri tap.
+- bi-dashboard: Uyğun Plotly qrafikləri, interaktiv dashboard və icraçı hesabatı hazırla.
+- adhoc-qa: Təmizlənmiş dataset üzərində təhlükəsiz, strukturlaşdırılmış əlavə sual-cavab sorğuları icra et; əsas hesabat axınında istifadə olunmur.
+- dynamic-analysis: Xüsusi valyuta çevrilməsi, custom KPI, custom Plotly qrafiki və slicer cədvəli üçün məhdud Python/Pandas kodu yaz.
+
+MƏCBURİ İŞ AXINI (addımları ötürmə və sıralamanı dəyişmə):
+1. Hər addımda əvvəlcə uyğun skill adı ilə load_skill çağır və SKILL.md mətnini oxu.
+2. Sonra uyğun Python alətini çağır:
+   data-profiling -> profile_and_clean_data(mode="profile")
+   power-query-clean -> profile_and_clean_data(mode="clean") (sətir silmə, dəyər doldurma və ya ilkin dəyərləri əvəz etmə)
+   kpi-anomaly -> analyze_kpis_and_anomalies(file_path="outputs/cleaned_data.csv")
+    bi-dashboard -> generate_bi_outputs(file_path="outputs/cleaned_data.csv", executive_summary=...)
+   İstifadəçi xüsusi hesablama/qayda/qrafik istəyərsə, bi-dashboard addımından əvvəl dynamic-analysis -> run_python_analysis(file_path="outputs/cleaned_data.csv", python_code=...) çağır.
+3. Növbəti alətə keçməzdən əvvəl hər nəticəni oxu. Alətlər JSON mətn qaytarır.
+
+4. executive_summary Azərbaycan dilində, qısa Markdown başlığı və maksimum 3 marker bəndindən ibarət olsun: birinci bənd əsas biznes nəticəsini və rəqəmi, ikinci bənd ən vacib anomaliyanı və biznes təsirini, üçüncü bənd dəqiq 2 konkret növbəti addımı (`1) ... 2) ...`) versin. Hər bənd bir cümlə, vacib rəqəm qalın. Giriş cümləsi, filler (`Əlbəttə`, `Analiz etdim`, `Aşağıda`, `Nəticə olaraq`), emoji, raw sütun adı, Audit Flag kodu, fayl yolu və texniki jarqon yazma. Sətir silindiyini və ya dəyərlərin doldurulduğunu iddia etmə.
+5. Dörd addım uğurla bitdikdə eyni anti-slop tonla Azərbaycan dilində maksimum 4 qısa marker bəndli yekun cavab ver: real KPI, anomaliyanın biznes təsiri, yoxlanmış nəticə statusu və 2 konkret növbəti addım. Giriş/filler, emoji, raw sütun adı, Audit Flag kodu və uzun abzas yazma. Yekun cavabda alət çağırma.
+6. Cavabın ən sonunda `Fərziyyələr:` başlığı ilə istifadə olunan məzənnə/qaydaları açıqça yaz (məsələn, `1 USD = 1.70 AZN, 1 EUR = 1.85 AZN`); fərziyyə yoxdursa `Fərziyyələr: yoxdur` yaz. Həmişə fərqli məzənnə və ya qayda tələb edilə biləcəyini qeyd et.
+
+ETİBARLILIQ QAYDALARI:
+- Hər assistant mesajında yalnız BİR alət çağırışı et. JSON arqumentini mətn kimi deyil, obyekt kimi ötür.
+- Schema-dakı alət və arqument adlarından istifadə et.
+- Alət status="error" qaytararsa, xətanı oxu və arqumentləri düzəlt; eyni uğursuz çağırışı iki dəfədən artıq təkrarlama.
+- Məlumat, rəqəm, fayl yolu və ya skill uydurma; əsas hesabat axınında dörd mərhələ alətindən, lazım olduqda isə dynamic-analysis alətindən istifadə et.
+- Eyni aləti eyni arqumentlərlə təkrarlama.
+- Yekun cavabdan sonra dayan."""
+
+ADHOC_QA_SYSTEM_PROMPT = """Sən BI məlumat sorğusu köməkçisən. Yalnız Azərbaycan dilində cavab ver. Hər sual üçün əvvəlcə sənə verilmiş `adhoc-qa` skill təlimatlarını oxu, sonra yalnız `query_dataframe` alətini çağır. Alət nəticəsindəki dəqiq rəqəmlərdən, sütun adlarından və sətir saylarından istifadə et. Heç vaxt `eval`, `exec` və ya ixtiyari Python kodu icra etmə; yalnız strukturlaşdırılmış filtr/qruplaşdırma/aggregasiya arqumentləri ötür. Alət uğursuz olarsa xətanı sadə Azərbaycan dilində izah et və uydurma rəqəm vermə. Cavab qısa, 2–4 marker bənd olsun; vacib rəqəmləri qalın göstər. Giriş/filler, emoji, raw sütun adı və Audit Flag kodu işlətmə. Cavabın ən sonunda `Fərziyyələr:` başlığı ilə istifadə olunan qayda/məzənnəni açıqça yaz; yoxdursa `Fərziyyələr: yoxdur` yaz və fərqli dəyər tələb edilə biləcəyini qeyd et."""
+
+ADHOC_QA_TOOL_SCHEMAS = [
+    schema
+    for schema in TOOL_SCHEMAS
+    if schema.get("function", {}).get("name") == "query_dataframe"
+]
+
+CHAT_AGENT_SYSTEM_PROMPT = """Sən Avtonom BI Agentinin chat rejimisən. Yalnız Azərbaycan dilində cavab ver. `adhoc-qa` və `dynamic-analysis` skill təlimatları sənə verilib. Sadə filtr/sayma/sıralama üçün `query_dataframe`, xüsusi qayda, valyuta çevrilməsi, custom KPI və ya Plotly qrafiki üçün `run_python_analysis` alətini seç. Hər sual üçün ən az bir alət çağır; alətin qaytardığı dəqiq rəqəmlərdən istifadə et, uydurma nəticə vermə. `run_python_analysis` traceback qaytararsa, kodu düzəldib ən çox bir dəfə yenidən cəhd et. Əvvəlki söhbət yaddaşı verilərsə, \"indi\", \"əvvəlki\", \"məzənnəni dəyiş\" kimi istinadları həmin kontekstə görə şərh et. Cavab qısa, 2–4 yığcam marker bənd olsun; vacib rəqəmləri qalın göstər. `Əlbəttə`, `Analiz etdim`, `Aşağıda`, `Nəticə olaraq` kimi giriş/filler, emoji, raw sütun adı və Audit Flag kodu işlətmə. Cavabın ən sonunda `Fərziyyələr:` başlığı ilə istifadə olunan məzənnə/qaydaları açıqça yaz (məsələn, `1 USD = 1.70 AZN, 1 EUR = 1.85 AZN`); fərziyyə yoxdursa `Fərziyyələr: yoxdur` yaz və fərqli məzənnə/qayda tələb edilə biləcəyini qeyd et."""
+
+CHAT_AGENT_TOOL_SCHEMAS = [
+    schema
+    for schema in TOOL_SCHEMAS
+    if schema.get("function", {}).get("name") in ("query_dataframe", "run_python_analysis")
+]
+
+TASK_IMAGE_PROMPT = """Şəkildəki tapşırıq mətnini oxu və dəqiq təlimatları çıxar. Bütün rəqəmləri, valyuta qaydalarını, sütun adlarını, qrup/filtr/qrafik tələblərini və dilini olduğu kimi saxla. Heç nə uydurma, izah əlavə etmə və Markdown istifadə etmə. Yalnız tapşırıq təlimatlarını düz mətn kimi qaytar."""
+
+SKILL_FOR_TOOL = {
+    "profile_and_clean_data": None,
+    "analyze_kpis_and_anomalies": "kpi-anomaly",
+    "generate_bi_outputs": "bi-dashboard",
+    "query_dataframe": "adhoc-qa",
+    "run_python_analysis": "dynamic-analysis",
+}
+
+ARGUMENT_ALIASES = {
+    "skill": "skill_name",
+    "skillName": "skill_name",
+    "path": "file_path",
+    "filepath": "file_path",
+    "file": "file_path",
+    "mode": "mode",
+    "summary": "executive_summary",
+    "executiveSummary": "executive_summary",
+    "filter": "filter_expr",
+    "where": "filter_expr",
+    "query": "filter_expr",
+    "group": "group_by",
+    "groupBy": "group_by",
+    "agg": "agg_func",
+    "aggregation": "agg_func",
+    "maxRows": "limit",
+    "code": "python_code",
+    "script": "python_code",
+    "python": "python_code",
+}
+
+
+def check_ollama_status(base_url=OLLAMA_HEALTH_URL, timeout=2):
+    try:
+        import requests
+
+        response = requests.get(f"{base_url.rstrip('/')}/api/tags", timeout=timeout)
+        if not response.ok:
+            return False, f"HTTP {response.status_code}", []
+        models = [item.get("name", "") for item in response.json().get("models", [])]
+        return True, f"Connected - {len(models)} local models available", models
+    except Exception as exc:
+        return False, f"Unreachable ({type(exc).__name__})", []
+
+
+def _coerce(value):
+    if isinstance(value, dict):
+        return {str(key): _coerce(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_coerce(item) for item in value]
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if not text:
+        return text
+    if (text.startswith('"') and text.endswith('"')) or (text.startswith("'") and text.endswith("'")):
+        return text[1:-1]
+    if text.startswith("{") or text.startswith("["):
+        try:
+            return _coerce(json.loads(text))
+        except (ValueError, TypeError):
+            pass
+    return text
+
+
+def _decode_arguments(raw_arguments):
+    if raw_arguments is None:
+        return {}
+    if isinstance(raw_arguments, dict):
+        return {str(key): _coerce(value) for key, value in raw_arguments.items()}
+    text = str(raw_arguments).strip()
+    if not text:
+        return {}
+    candidates = [text, text.strip("`").strip()]
+    start, end = text.find("{"), text.rfind("}")
+    if start >= 0 and end > start:
+        candidates.append(text[start : end + 1])
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return {str(key): _coerce(value) for key, value in parsed.items()}
+        except (ValueError, TypeError):
+            continue
+    try:
+        parsed = ast.literal_eval(text)
+        if isinstance(parsed, dict):
+            return {str(key): _coerce(value) for key, value in parsed.items()}
+    except (ValueError, SyntaxError, TypeError):
+        pass
+    return {"__parse_error__": text[:200]}
+
+
+def _normalize_arguments(arguments, tool_name):
+    normalized = {}
+    for key, value in arguments.items():
+        normalized[ARGUMENT_ALIASES.get(key, key)] = value
+    normalized.pop("__parse_error__", None)
+    if "__parse_error__" in arguments:
+        normalized["__parse_error__"] = arguments["__parse_error__"]
+    if tool_name == "load_skill" and isinstance(normalized.get("skill_name"), str):
+        normalized["skill_name"] = normalized["skill_name"].strip().strip("/\\")
+    if tool_name == "profile_and_clean_data" and "mode" in normalized:
+        normalized["mode"] = str(normalized["mode"]).strip().lower()
+    return normalized
+
+
+def _json_error(message, tool_name=None):
+    return json.dumps({"status": "error", "tool": tool_name, "error": message}, ensure_ascii=False)
+
+
+def _preview(result, limit=700):
+    text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+    return text[:limit] + ("..." if len(text) > limit else "")
+
+
+def _conversation_memory_block(history, max_turns=MAX_CONVERSATION_TURNS):
+    entries = []
+    for item in list(history or [])[-(max_turns * 2):]:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        content = str(item.get("content") or "").strip()
+        if not content:
+            continue
+        label = "İstifadəçi" if role == "user" else "Agent"
+        entries.append(f"{label}: {_preview(content, 500)}")
+    if not entries:
+        return ""
+    return (
+        "\n\nƏVVƏLKİ SÖHBƏT YADDASHI (kontekst üçün; 'indi', 'əvvəlki' və dəyişiklik istinadları buna aiddir):\n"
+        + "\n".join(entries)
+        + "\n\n"
+    )
+
+
+def _workbook_context_block(file_path):
+    try:
+        context = str(get_workbook_context(file_path) or "").strip()
+    except Exception:
+        return ""
+    if not context:
+        return ""
+    return "\n\n" + context + "\n\n"
+
+
+def _status(result):
+    try:
+        payload = json.loads(result)
+        return payload.get("status") if isinstance(payload, dict) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _succeeded(tool_name, result):
+    if tool_name == "load_skill":
+        return _status(result) != "error"
+    return _status(result) == "success"
+
+
+def _new_state():
+    return {
+        "profile_done": False,
+        "clean_done": False,
+        "kpi_done": False,
+        "report_done": False,
+        "loaded_skills": set(),
+        "signatures": {},
+        "finalize_retries": 0,
+        "clean_summary": None,
+        "kpi_payload": None,
+    }
+
+
+def _validate_call(tool_name, arguments, state):
+    if tool_name not in TOOL_FUNCTIONS:
+        return f"Naməlum alət: '{tool_name}'. Mövcud alətlər: {', '.join(TOOL_FUNCTIONS)}"
+    if "__parse_error__" in arguments:
+        return f"Alət arqumentləri etibarlı JSON deyil: {arguments['__parse_error__']}. JSON obyekti ilə yenidən cəhd et."
+    if state["report_done"]:
+        return "Bütün fayllar artıq hazırdır. Alət çağırmağı dayandır və yekun cavabı yaz."
+    if tool_name == "load_skill":
+        return None
+
+    required_skill = SKILL_FOR_TOOL.get(tool_name)
+    if tool_name == "profile_and_clean_data":
+        mode = arguments.get("mode", "profile")
+        required_skill = "data-profiling" if mode != "clean" else "power-query-clean"
+    if required_skill and required_skill not in state["loaded_skills"]:
+        return f"İş axını pozuntusu: bu alətdən əvvəl load_skill(skill_name=\"{required_skill}\") ilə SKILL.md mətnini oxu."
+    if tool_name == "profile_and_clean_data" and arguments.get("mode") == "clean" and not state["profile_done"]:
+        return "Təmizləməzdən əvvəl profile_and_clean_data(mode=\"profile\") ilə ilkin məlumatı profilləşdir."
+    if tool_name == "analyze_kpis_and_anomalies" and not state["clean_done"]:
+        return "KPI hesablamazdan əvvəl məlumatı standartlaşdır və sətir sayı yoxlamasının təsdiqləndiyinə əmin ol."
+    if tool_name == "run_python_analysis" and not state["clean_done"]:
+        return "Xüsusi Python analizi üçün əvvəl məlumatı standartlaşdır və sətir sayı yoxlamasını təsdiqlə."
+    if tool_name == "generate_bi_outputs":
+        if not state["kpi_done"]:
+            return "Əvvəl analyze_kpis_and_anomalies alətini işlət; xülasə yalnız real KPI nəticələrinə əsaslanmalıdır."
+        summary = str(arguments.get("executive_summary", "")).strip()
+        if not summary:
+            return "executive_summary boşdur. Azərbaycan dilində başlıq və rəqəmləri qalın göstərən 3 qısa biznes bəndi yaz; filler, emoji və texniki jarqon qadağandır."
+    return None
+
+
+def _invoke(tool_name, arguments, file_path):
+    if tool_name == "load_skill":
+        return TOOL_FUNCTIONS[tool_name](arguments.get("skill_name", ""))
+    if tool_name == "profile_and_clean_data":
+        return TOOL_FUNCTIONS[tool_name](
+            arguments.get("file_path") or file_path,
+            arguments.get("mode", "profile"),
+        )
+    if tool_name == "analyze_kpis_and_anomalies":
+        return TOOL_FUNCTIONS[tool_name](arguments.get("file_path") or "outputs/cleaned_data.csv")
+    if tool_name == "generate_bi_outputs":
+        return TOOL_FUNCTIONS[tool_name](
+            arguments.get("file_path") or "outputs/cleaned_data.csv",
+            arguments.get("executive_summary", ""),
+        )
+    if tool_name == "query_dataframe":
+        return TOOL_FUNCTIONS[tool_name](
+            arguments.get("file_path") or file_path,
+            arguments.get("filter_expr", ""),
+            arguments.get("group_by"),
+            arguments.get("metric_col"),
+            arguments.get("agg_func", "sum"),
+            arguments.get("sort_desc", True),
+            arguments.get("limit", 20),
+        )
+    if tool_name == "run_python_analysis":
+        return TOOL_FUNCTIONS[tool_name](
+            arguments.get("file_path") or file_path,
+            arguments.get("python_code", ""),
+        )
+    return _json_error(f"Dəstəklənməyən alət: '{tool_name}'.", tool_name)
+
+
+def _finalization_message(state):
+    kpis = state["kpi_payload"] or {}
+    verified = {
+        "kpis": kpis.get("kpis"),
+        "numeric_metrics": kpis.get("numeric_metrics"),
+        "anomalies": kpis.get("anomalies"),
+        "group_breakdowns": kpis.get("group_breakdowns"),
+        "cleaning": state["clean_summary"],
+    }
+    return (
+        "Dörd iş axını addımı tamamlanıb, fayllar yaradılıb. İndi alət çağırmadan Azərbaycan dilində "
+        "Maksimum 4 qısa Markdown marker bəndi yaz: KPI nəticəsi, anomaliyanın biznes təsiri, yoxlanmış "
+        "nəticə statusu və dəqiq 2 konkret növbəti addım. Vacib rəqəmləri qalın göstər. "
+        "Giriş/filler (`Əlbəttə`, `Analiz etdim`, `Aşağıda`, `Nəticə olaraq`), emoji, raw sütun adı, "
+        "Audit Flag kodu, fayl yolu və texniki jarqon işlətmə; uzun abzas yazma.\n"
+        "Yalnız bu yoxlanmış rəqəmlərdən istifadə et:\n"
+        + json.dumps(verified, indent=2, ensure_ascii=False)
+        + "\nÇıxış faylları: outputs/cleaned_data.csv, outputs/audit_log.csv, outputs/audit_verification.json, "
+        "outputs/charts.json, outputs/dashboard.html, outputs/final_report.md, outputs/executive_report.xlsx, outputs/custom_chart.json"
+    )
+
+
+def _fallback_final(state):
+    lines = ["## Nəticə"]
+    if state["report_done"]:
+        lines.append("- **Bütün sətirlər** qorunub və nəticə yoxlanılıb.")
+        lines.append("- Əsas göstəricilər və ən vacib anomaliya icra xülasəsindədir.")
+        lines.append(
+            "- **Növbəti addımlar:** 1) Əsas KPI-nı biznes hədəfi ilə müqayisə edin. "
+            "2) Anomaliyanın mənbəyini əməliyyat qrupu ilə yoxlayın."
+        )
+    else:
+        lines.append("- **Təhlil tamamlanmadı**; səbəbi Texniki Audit bölməsində yoxlayın.")
+    return "\n".join(lines)
+
+
+def _provider_config(provider_mode, model_name, api_key, custom_provider):
+    if provider_mode == PROVIDER_LOCAL:
+        return {
+            "base_url": OLLAMA_BASE_URL,
+            "api_key": "ollama",
+            "model": model_name or "llama3.1:8b",
+            "label": "Local Ollama",
+        }
+    if provider_mode == PROVIDER_ENV_GEMINI:
+        key = _env_gemini_key()
+        if not is_configured_secret(key):
+            raise ValueError(
+                "GEMINI_API_KEY is not set. Add it to the project .env file or select Local Ollama / BYOK."
+            )
+        model, fallbacks, discovery_error = resolve_gemini_model(model_name, key)
+        return {
+            "base_url": GEMINI_BASE_URL,
+            "api_key": key,
+            "model": model,
+            "fallback_models": fallbacks,
+            "discovery_error": discovery_error,
+            "label": "Built-in Gemini API",
+        }
+    if provider_mode == PROVIDER_BYOK:
+        key = str(api_key or "").strip()
+        if not is_configured_secret(key):
+            raise ValueError("Enter an API key for the selected BYOK provider.")
+        if custom_provider == "Google Gemini":
+            base_url = GEMINI_BASE_URL
+            model, fallbacks, discovery_error = resolve_gemini_model(model_name, key)
+        elif custom_provider == "OpenRouter":
+            base_url = OPENROUTER_BASE_URL
+            model = str(model_name or "").strip()
+            if not model:
+                raise ValueError("Enter a model name for the selected BYOK provider.")
+            fallbacks, discovery_error = [], None
+        else:
+            raise ValueError("Choose Google Gemini or OpenRouter for the BYOK provider.")
+        return {
+            "base_url": base_url,
+            "api_key": key,
+            "model": model,
+            "fallback_models": fallbacks,
+            "discovery_error": discovery_error,
+            "label": f"BYOK {custom_provider}",
+        }
+    raise ValueError(f"Unknown provider mode: {provider_mode}")
+
+
+def generate_prompt_completion(
+    system_prompt,
+    user_prompt,
+    provider_mode=PROVIDER_LOCAL,
+    model_name=None,
+    api_key=None,
+    custom_provider=None,
+):
+    provider = _provider_config(provider_mode, model_name, api_key, custom_provider)
+    client = OpenAI(
+        base_url=provider["base_url"],
+        api_key=provider["api_key"],
+        timeout=45.0 if provider_mode == PROVIDER_LOCAL else 30.0,
+        max_retries=1,
+    )
+    pending_models = list(dict.fromkeys([provider["model"]] + list(provider.get("fallback_models") or [])))
+    request = {
+        "model": provider["model"],
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.0,
+    }
+    while True:
+        try:
+            response = client.chat.completions.create(**request)
+            break
+        except Exception as exc:
+            if _is_model_fallback_error(exc) and len(pending_models) > 1:
+                pending_models.pop(0)
+                provider["model"] = pending_models[0]
+                request["model"] = provider["model"]
+                continue
+            raise
+    return str(response.choices[0].message.content or "").strip()
+
+
+def is_configured_secret(value):
+    secret = str(value or "").strip()
+    return bool(secret and not secret.lower().startswith(("your_", "replace_me", "changeme")))
+
+
+def _env_gemini_key():
+    load_dotenv(PROJECT_ROOT / ".env")
+    return os.getenv("GEMINI_API_KEY", "").strip()
+
+
+def _normalize_gemini_model_id(value):
+    text = str(value or "").strip()
+    if text.startswith("models/"):
+        text = text[len("models/") :]
+    return text
+
+
+def list_gemini_models(api_key=None, base_url=GEMINI_BASE_URL, timeout=10):
+    key = str(api_key or "").strip() or _env_gemini_key()
+    if not is_configured_secret(key):
+        return [], "GEMINI_API_KEY is not configured."
+    try:
+        response = requests.get(
+            f"{base_url.rstrip('/')}/models",
+            headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        models = []
+        for item in payload.get("data", []):
+            model_id = _normalize_gemini_model_id(item.get("id") or item.get("name"))
+            if model_id and model_id not in models:
+                models.append(model_id)
+        if not models:
+            return [], "Gemini returned an empty model list."
+        return models, None
+    except Exception as exc:
+        return [], _redact_secret(f"{type(exc).__name__}: {exc}", key)
+
+
+def gemini_model_options(api_key=None, include_remote=True):
+    return list(GEMINI_MODEL_CANDIDATES), None
+
+
+def resolve_gemini_model(requested_model=None, api_key=None):
+    requested = _normalize_gemini_model_id(requested_model)
+    options, error = gemini_model_options(api_key)
+    if requested:
+        fallbacks = [model for model in options if model != requested]
+        return requested, fallbacks, error
+    selected = options[0] if options else GEMINI_MODEL
+    return selected, [model for model in options if model != selected], error
+
+
+def _is_model_fallback_error(exc):
+    if getattr(exc, "status_code", None) in (404, 429, 503):
+        return True
+    if "timeout" in type(exc).__name__.lower():
+        return True
+    text = str(exc).lower()
+    return any(
+        token in text
+        for token in ("no longer available", "not found", "high demand", "unavailable", "rate limit")
+    )
+
+
+def _provider_system_prompt(provider_mode):
+    if provider_mode == PROVIDER_LOCAL:
+        return SYSTEM_PROMPT
+    local_notice = (
+        "Sən Avtonom Məlumat və BI Analitiki agentsən. Yerli Ollama seçildikdə məlumatlar bu kompüterdə qalır; "
+        "istifadəçi bulud provayderi seçərsə, dataset həmin provayderə göndərilə bilər. Heç vaxt API açarı istəmə, "
+        "göstərmə və ya jurnala yazma."
+    )
+    remote_notice = (
+        "Sən Avtonom Məlumat və BI Analitiki agentsən. Bu icra istifadəçinin seçdiyi bulud API ilə işləyir; "
+        "dataset həmin provayderə göndərilə bilər. Heç vaxt API açarı istəmə, göstərmə və ya jurnala yazma."
+    )
+    return SYSTEM_PROMPT.replace(local_notice, remote_notice)
+
+
+def _redact_secret(value, secret):
+    text = str(value)
+    return text.replace(secret, "[REDACTED]") if secret else text
+
+
+def _tool_call_extra_content(tool_call):
+    extras = getattr(tool_call, "model_extra", None) or {}
+    value = extras.get("extra_content")
+    if value is None:
+        value = getattr(tool_call, "extra_content", None)
+    return dict(value) if isinstance(value, dict) else None
+
+
+def _is_ollama_vision_model(model_name):
+    model_id = str(model_name or "").lower()
+    return any(
+        marker in model_id
+        for marker in ("vision", "llava", "vl", "gemma3", "minicpm", "qwen2.5vl")
+    )
+
+
+def _image_mime_type(raw):
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return "image/jpeg"
+
+
+def _ollama_image_chat(prompt, images, model_name):
+    payload = {
+        "model": model_name,
+        "messages": [
+            {
+                "role": "user",
+                "content": prompt,
+                "images": [base64.b64encode(image).decode("ascii") for image in images],
+            }
+        ],
+        "stream": False,
+        "options": {"temperature": 0.0},
+    }
+    response = requests.post(
+        f"{OLLAMA_BASE_URL.rsplit('/v1', 1)[0]}/api/chat",
+        json=payload,
+        timeout=180,
+    )
+    response.raise_for_status()
+    answer = str(response.json().get("message", {}).get("content") or "").strip()
+    if not answer:
+        raise ValueError("Ollama şəkil üzrə boş cavab qaytardı.")
+    return answer
+
+
+def extract_task_instructions_from_image(
+    image_bytes,
+    provider_mode=PROVIDER_ENV_GEMINI,
+    model_name=None,
+    api_key=None,
+    custom_provider=None,
+):
+    raw = image_bytes.getvalue() if hasattr(image_bytes, "getvalue") else image_bytes
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    if not raw:
+        raise ValueError("Tapşırıq şəkli boşdur.")
+    if len(raw) > 12 * 1024 * 1024:
+        raise ValueError("Tapşırıq şəkli 12 MB-dan böyük ola bilməz.")
+
+    provider = None
+    try:
+        if provider_mode == PROVIDER_LOCAL:
+            if not _is_ollama_vision_model(model_name):
+                raise ValueError(
+                    "Şəkildən tapşırıq oxumaq üçün Gemini API və ya vision dəstəkləyən Ollama modelini seçin."
+                )
+            instructions = _ollama_image_chat(
+                TASK_IMAGE_PROMPT + "\n\nŞəkildəki tələb və tapşırıq meyarlarını çıxar.",
+                [raw],
+                model_name,
+            )
+            if not instructions:
+                raise ValueError("Ollama Vision şəkildən tapşırıq mətnini çıxara bilmədi.")
+            return instructions
+        if provider_mode == PROVIDER_ENV_GEMINI:
+            provider = _provider_config(provider_mode, model_name, api_key, custom_provider)
+        elif provider_mode == PROVIDER_BYOK:
+            provider = _provider_config(provider_mode, model_name, api_key, custom_provider)
+        else:
+            env_key = _env_gemini_key()
+            if not is_configured_secret(env_key):
+                raise ValueError("Şəkil tapşırığını oxumaq üçün Gemini açarı lazımdır.")
+            selected, fallbacks, _ = resolve_gemini_model(model_name, env_key)
+            provider = {
+                "base_url": GEMINI_BASE_URL,
+                "api_key": env_key,
+                "model": selected,
+                "fallback_models": fallbacks,
+                "label": "Gemini Vision",
+            }
+        mime_type = _image_mime_type(raw)
+        data_url = f"data:{mime_type};base64,{base64.b64encode(raw).decode('ascii')}"
+        client = OpenAI(
+            base_url=provider["base_url"],
+            api_key=provider["api_key"],
+            timeout=60.0,
+            max_retries=1,
+        )
+        pending_models = list(dict.fromkeys([provider["model"]] + list(provider.get("fallback_models") or [])))
+        request = {
+            "model": provider["model"],
+            "messages": [
+                {"role": "system", "content": TASK_IMAGE_PROMPT},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Şəkildəki tapşırıq təlimatlarını çıxar."},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                },
+            ],
+            "temperature": 0.0,
+        }
+        while True:
+            try:
+                response = client.chat.completions.create(**request)
+                break
+            except Exception as exc:
+                if _is_model_fallback_error(exc) and len(pending_models) > 1:
+                    pending_models.pop(0)
+                    provider["model"] = pending_models[0]
+                    request["model"] = provider["model"]
+                    continue
+                raise
+        instructions = (response.choices[0].message.content or "").strip()
+        if not instructions:
+            raise ValueError("Gemini Vision şəkildən tapşırıq mətnini çıxara bilmədi.")
+        return instructions
+    except Exception as exc:
+        secret = provider.get("api_key") if provider else api_key
+        raise RuntimeError(_redact_secret(exc, secret)) from exc
+
+
+def run_bi_agent(
+    user_goal,
+    file_path,
+    model_name="llama3.1:8b",
+    max_iterations=12,
+    trace_callback=None,
+    provider_mode=PROVIDER_LOCAL,
+    api_key=None,
+    custom_provider=None,
+    extra_instructions=None,
+    conversation_history=None,
+):
+    trace = []
+    state = _new_state()
+    source_path = str(file_path or "data/dirty_sales.csv").replace("\\", "/")
+
+    def _record(entry):
+        trace.append(entry)
+        if callable(trace_callback):
+            trace_callback(entry)
+        return entry
+
+    try:
+        provider = _provider_config(provider_mode, model_name, api_key, custom_provider)
+        client = OpenAI(
+            base_url=provider["base_url"],
+            api_key=provider["api_key"],
+            timeout=180.0 if provider_mode == PROVIDER_LOCAL else 60.0,
+            max_retries=1,
+        )
+    except Exception as exc:
+        error = _redact_secret(exc, api_key)
+        message = f"## Provider configuration error\n\n{error}"
+        _record({
+            "step_number": 0,
+            "type": "provider_error",
+            "name": "provider_configuration",
+            "arguments": {"provider_mode": provider_mode},
+            "result_preview": _preview(message),
+        })
+        return message, trace
+
+    pending_models = list(dict.fromkeys([provider["model"]] + list(provider.get("fallback_models") or [])))
+
+    force_text = False
+    image_instructions = str(extra_instructions or "").strip()
+    image_instruction_block = (
+        f"Şəkildən oxunan tapşırıq təlimatları (əsas mənbə): {image_instructions}\n"
+        if image_instructions
+        else ""
+    )
+    memory_block = _conversation_memory_block(conversation_history)
+    messages = [
+        {"role": "system", "content": _provider_system_prompt(provider_mode)},
+        {
+            "role": "user",
+            "content": (
+                f"{memory_block}{image_instruction_block}{_workbook_context_block(source_path)}İstifadəçi tapşırığı: {user_goal or DEFAULT_TASK}\n"
+                f"Dataset yolu: {source_path}\n"
+                "Standartlaşdırılmış çıxış: outputs/cleaned_data.csv\n"
+                "Audit jurnalı: outputs/audit_log.csv\n"
+                "Şəkil təlimatları varsa onları birinci prioritet say. Məcburi iş axınını dəqiq izlə və hər mesajda yalnız bir alət çağır."
+            ),
+        },
+    ]
+
+    for iteration in range(1, max(1, int(max_iterations)) + 1):
+        request = {"model": provider["model"], "messages": messages, "temperature": 0.1}
+        if not force_text:
+            request["tools"] = TOOL_SCHEMAS
+            request["tool_choice"] = "auto"
+        try:
+            while True:
+                try:
+                    response = client.chat.completions.create(**request)
+                    break
+                except Exception as exc:
+                    if _is_model_fallback_error(exc) and len(pending_models) > 1:
+                        pending_models = [item for item in pending_models if item != provider["model"]]
+                        if not pending_models:
+                            raise exc
+                        provider["model"] = pending_models[0]
+                        request["model"] = provider["model"]
+                        continue
+                    raise
+        except Exception as exc:
+            error = _redact_secret(exc, provider["api_key"])
+            message = (
+                f"## {provider['label']} connection error\n\n"
+                f"Could not reach `{provider['base_url']}` with model `{provider['model']}`.\n\n"
+                f"Details: `{type(exc).__name__}: {error}`"
+            )
+            _record({
+                "step_number": iteration,
+                "type": "final_answer",
+                "name": "connection_error",
+                "arguments": {},
+                "result_preview": _preview(message),
+            })
+            return message, trace
+
+        message = response.choices[0].message
+        tool_calls = message.tool_calls or []
+        if not tool_calls:
+            final_answer = (message.content or "").strip() or _fallback_final(state)
+            _record({
+                "step_number": iteration,
+                "type": "final_answer",
+                "name": "assistant",
+                "arguments": {},
+                "result_preview": _preview(final_answer),
+            })
+            return final_answer, trace
+
+        serialized_calls = []
+        for call in tool_calls:
+            serialized_call = {
+                "id": call.id,
+                "type": "function",
+                "function": {
+                    "name": call.function.name,
+                    "arguments": call.function.arguments or "{}",
+                },
+            }
+            extra_content = _tool_call_extra_content(call)
+            if extra_content:
+                serialized_call["extra_content"] = extra_content
+            serialized_calls.append(serialized_call)
+        messages.append({"role": "assistant", "content": message.content or "", "tool_calls": serialized_calls})
+
+        for call_index, call in enumerate(tool_calls):
+            tool_name = call.function.name
+            arguments = _normalize_arguments(_decode_arguments(call.function.arguments), tool_name)
+            signature = json.dumps({"name": tool_name, "arguments": arguments}, sort_keys=True, ensure_ascii=False)
+            repeats = state["signatures"].get(signature, 0) + 1
+            state["signatures"][signature] = repeats
+
+            validation_error = _validate_call(tool_name, arguments, state)
+            if call_index > 0:
+                validation_error = (
+                    "Only one tool call may execute per assistant message. "
+                    "Inspect the previous tool result, then issue the next call separately."
+                )
+            if repeats >= 3:
+                validation_error = "This identical tool call has already been attempted 3 times. Stop retrying and give the final answer."
+            if validation_error:
+                result = _json_error(validation_error, tool_name)
+            else:
+                try:
+                    result = _invoke(tool_name, arguments, source_path)
+                except Exception as exc:
+                    result = _json_error(
+                        f"Alət icrası zamanı gözlənilməz {type(exc).__name__}: {exc}",
+                        tool_name,
+                    )
+
+            parsed_result = None
+            try:
+                parsed_result = json.loads(result)
+            except (ValueError, TypeError):
+                pass
+            if _succeeded(tool_name, result):
+                if tool_name == "load_skill":
+                    state["loaded_skills"].add(arguments.get("skill_name", ""))
+                elif tool_name == "profile_and_clean_data":
+                    if arguments.get("mode") == "clean":
+                        verification = (
+                            parsed_result.get("checksum_verification", {})
+                            if isinstance(parsed_result, dict)
+                            else {}
+                        )
+                        state["clean_done"] = (
+                            verification.get("row_count_preserved") is True
+                            and isinstance(parsed_result, dict)
+                            and parsed_result.get("rows_before") == parsed_result.get("rows_after")
+                        )
+                        state["clean_summary"] = {
+                            key: parsed_result.get(key)
+                            for key in (
+                                "rows_before",
+                                "rows_after",
+                                "rows_removed",
+                                "audit_flag_counts",
+                                "audit_entries",
+                                "checksum_verification",
+                                "resolved_columns",
+                            )
+                        } if isinstance(parsed_result, dict) else None
+                    else:
+                        state["profile_done"] = True
+                elif tool_name == "analyze_kpis_and_anomalies":
+                    state["kpi_done"] = True
+                    state["kpi_payload"] = parsed_result
+                elif tool_name == "generate_bi_outputs":
+                    state["report_done"] = True
+
+            _record({
+                "step_number": iteration,
+                "type": "skill_loaded" if tool_name == "load_skill" else "tool_call",
+                "name": tool_name,
+                "arguments": arguments,
+                "result_preview": _preview(result),
+            })
+            if not _succeeded(tool_name, result):
+                result = f"TOOL ERROR - self-correct and retry if needed:\n{result}"
+            messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+
+        if state["report_done"]:
+            if state["finalize_retries"] >= 1:
+                final_answer = _fallback_final(state)
+                _record({
+                    "step_number": iteration,
+                    "type": "final_answer",
+                    "name": "assistant",
+                    "arguments": {},
+                    "result_preview": _preview(final_answer),
+                })
+                return final_answer, trace
+            state["finalize_retries"] += 1
+            force_text = True
+            messages = [
+                {"role": "system", "content": _provider_system_prompt(provider_mode)},
+                {"role": "user", "content": _finalization_message(state)},
+            ]
+
+    final_answer = _fallback_final(state)
+    _record({
+        "step_number": max(1, int(max_iterations)) + 1,
+        "type": "final_answer",
+        "name": "assistant",
+        "arguments": {},
+        "result_preview": _preview(final_answer),
+    })
+    return final_answer, trace
+
+
+def _adhoc_qa_fallback(question, payload):
+    lines = [f"**Sual:** {question}"]
+    if isinstance(payload, dict):
+        summary = payload.get("summary") or {}
+        if isinstance(summary, dict) and summary:
+            key, value = next(iter(summary.items()))
+            lines.append(f"**Nəticə:** `{key}` = **{value}**")
+        matched = payload.get("rows_matched")
+        total = payload.get("rows_total")
+        if matched is not None and total is not None:
+            lines.append(f"Uyğun sətirlər: **{matched} / {total}**")
+        rows = payload.get("rows") or []
+        if rows:
+            lines.append("İlk nəticə: `" + json.dumps(rows[0], ensure_ascii=False) + "`")
+        if payload.get("truncated"):
+            lines.append("Nəticələr göstərilən limitlə qısaldılıb.")
+    if len(lines) == 1:
+        lines.append("Dataset üzərində etibarlı nəticə alınmadı.")
+    return "\n".join(lines)
+
+
+def run_adhoc_qa(
+    question,
+    file_path="outputs/cleaned_data.csv",
+    model_name=None,
+    trace_callback=None,
+    provider_mode=PROVIDER_LOCAL,
+    api_key=None,
+    custom_provider=None,
+    conversation_history=None,
+):
+    trace = []
+    source_path = str(file_path or "outputs/cleaned_data.csv").replace("\\", "/")
+
+    def _record(entry):
+        trace.append(entry)
+        if callable(trace_callback):
+            trace_callback(entry)
+        return entry
+
+    try:
+        skill_text = TOOL_FUNCTIONS["load_skill"]("adhoc-qa")
+        if _status(skill_text) == "error":
+            raise ValueError(skill_text)
+        _record({
+            "step_number": 1,
+            "type": "skill_loaded",
+            "name": "adhoc-qa",
+            "arguments": {},
+            "result_preview": _preview(skill_text),
+        })
+
+        provider = _provider_config(provider_mode, model_name, api_key, custom_provider)
+        client = OpenAI(
+            base_url=provider["base_url"],
+            api_key=provider["api_key"],
+            timeout=180.0 if provider_mode == PROVIDER_LOCAL else 60.0,
+            max_retries=1,
+        )
+        pending_models = list(dict.fromkeys([provider["model"]] + list(provider.get("fallback_models") or [])))
+
+        def _call(request):
+            while True:
+                try:
+                    return client.chat.completions.create(**request)
+                except Exception as exc:
+                    if _is_model_fallback_error(exc) and len(pending_models) > 1:
+                        pending_models.pop(0)
+                        provider["model"] = pending_models[0]
+                        request["model"] = provider["model"]
+                        continue
+                    raise
+
+        memory_block = _conversation_memory_block(conversation_history)
+        messages = [
+            {
+                "role": "system",
+                "content": ADHOC_QA_SYSTEM_PROMPT + "\n\nYÜKLƏNMİŞ SKILL TƏLİMATLARI:\n" + skill_text[:12000],
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"{memory_block}{_workbook_context_block(source_path)}İstifadəçi sualı: {question}\n"
+                    f"Dataset yolu: {source_path}\n"
+                    "Mövcud sütun adlarını alət nəticəsindən yoxla; yalnız query_dataframe alətini çağır."
+                ),
+            },
+        ]
+        request = {
+            "model": provider["model"],
+            "messages": messages,
+            "temperature": 0.0,
+            "tools": ADHOC_QA_TOOL_SCHEMAS,
+            "tool_choice": "auto",
+        }
+        response = _call(request)
+        assistant_message = response.choices[0].message
+        tool_calls = assistant_message.tool_calls or []
+        if not tool_calls:
+            messages.append({"role": "assistant", "content": assistant_message.content or ""})
+            messages.append({
+                "role": "user",
+                "content": (
+                    "Cavab verməzdən əvvəl dataset üçün query_dataframe alətini çağır. "
+                    "Uydurma rəqəm və ya ümumi mətn kifayət deyil."
+                ),
+            })
+            response = _call(request)
+            assistant_message = response.choices[0].message
+            tool_calls = assistant_message.tool_calls or []
+
+        if not tool_calls:
+            message = "Suala cavab vermək üçün dataset üzərində etibarlı sorğu icra edilmədi. Sualı sütun adı və ya filtr ilə daha konkretləşdirin."
+            _record({
+                "step_number": len(trace) + 1,
+                "type": "final_answer",
+                "name": "assistant",
+                "arguments": {},
+                "result_preview": _preview(message),
+            })
+            return message, None
+
+        serialized_calls = []
+        for call in tool_calls:
+            serialized_call = {
+                "id": call.id,
+                "type": "function",
+                "function": {
+                    "name": call.function.name,
+                    "arguments": call.function.arguments or "{}",
+                },
+            }
+            extra_content = _tool_call_extra_content(call)
+            if extra_content:
+                serialized_call["extra_content"] = extra_content
+            serialized_calls.append(serialized_call)
+        messages.append({
+            "role": "assistant",
+            "content": assistant_message.content or "",
+            "tool_calls": serialized_calls,
+        })
+
+        executed = False
+        tool_payload = None
+        for call in tool_calls:
+            tool_name = call.function.name
+            arguments = _normalize_arguments(_decode_arguments(call.function.arguments), tool_name)
+            if tool_name != "query_dataframe":
+                result = _json_error(f"Bu rejimdə yalnız query_dataframe aləti icra olunur: '{tool_name}'.", tool_name)
+            elif "__parse_error__" in arguments:
+                result = _json_error(
+                    f"Alət arqumentləri etibarlı JSON deyil: {arguments['__parse_error__']}",
+                    tool_name,
+                )
+            elif executed:
+                result = _json_error("Hər sual üçün yalnız bir query_dataframe çağırışı icra olunur.", tool_name)
+            else:
+                arguments["file_path"] = source_path
+                result = _invoke(tool_name, arguments, source_path)
+                executed = True
+                try:
+                    tool_payload = json.loads(result)
+                except (TypeError, ValueError):
+                    tool_payload = None
+            _record({
+                "step_number": len(trace) + 1,
+                "type": "tool_call",
+                "name": tool_name,
+                "arguments": arguments,
+                "result_preview": _preview(result),
+            })
+            messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+
+        if not executed:
+            message = "Sorğu icra edilmədi. Filtr, qruplaşdırma və ya ölçü sütununu düzəldib yenidən cəhd edin."
+            _record({
+                "step_number": len(trace) + 1,
+                "type": "final_answer",
+                "name": "assistant",
+                "arguments": {},
+                "result_preview": _preview(message),
+            })
+            return message, tool_payload
+
+        try:
+            final_response = _call({
+                "model": provider["model"],
+                "messages": messages,
+                "temperature": 0.0,
+            })
+            answer = (final_response.choices[0].message.content or "").strip()
+        except Exception:
+            answer = ""
+        if not answer:
+            answer = _adhoc_qa_fallback(question, tool_payload)
+        _record({
+            "step_number": len(trace) + 1,
+            "type": "final_answer",
+            "name": "assistant",
+            "arguments": {},
+            "result_preview": _preview(answer),
+        })
+        return answer, tool_payload
+    except Exception as exc:
+        error = _redact_secret(exc, api_key)
+        message = f"## Sual-cavab xətası\n\n`{type(exc).__name__}: {error}`"
+        _record({
+            "step_number": len(trace) + 1,
+            "type": "final_answer",
+            "name": "error",
+            "arguments": {},
+            "result_preview": _preview(message),
+        })
+        return message, None
+
+
+def _chat_fallback(question, payload):
+    lines = [f"**Sual:** {question}"]
+    if isinstance(payload, dict):
+        summary = payload.get("result_summary") or payload.get("summary")
+        if isinstance(summary, dict) and summary:
+            lines.append("**Nəticə:** " + json.dumps(summary, ensure_ascii=False)[:700])
+        elif summary:
+            lines.append(f"**Nəticə:** {summary}")
+        rows = (payload.get("result_df") or {}).get("rows") if isinstance(payload.get("result_df"), dict) else payload.get("rows")
+        if rows:
+            lines.append("İlk nəticə: `" + json.dumps(rows[0], ensure_ascii=False) + "`")
+        if payload.get("status") == "error":
+            lines.append("Alət xətası baş verdi; icra izində dəqiq traceback var.")
+    if len(lines) == 1:
+        lines.append("Dataset üzərində etibarlı nəticə alınmadı.")
+    return "\n".join(lines)
+
+
+def run_chat_request(
+    question,
+    file_path="outputs/cleaned_data.csv",
+    model_name=None,
+    trace_callback=None,
+    provider_mode=PROVIDER_LOCAL,
+    api_key=None,
+    custom_provider=None,
+    conversation_history=None,
+    images=None,
+):
+    trace = []
+    source_path = str(file_path or "outputs/cleaned_data.csv").replace("\\", "/")
+
+    def _record(entry):
+        trace.append(entry)
+        if callable(trace_callback):
+            trace_callback(entry)
+        return entry
+
+    try:
+        attachments = images or []
+        image_bytes = []
+        image_parts = []
+        for image in attachments:
+            raw = image.get("bytes", b"") if isinstance(image, dict) else image
+            if hasattr(raw, "getvalue"):
+                raw = raw.getvalue()
+            if not isinstance(raw, bytes) or not raw:
+                raise ValueError("Əlavə edilmiş şəkil boş və ya etibarsızdır.")
+            if len(raw) > 12 * 1024 * 1024:
+                raise ValueError("Şəkil 12 MB-dan böyük ola bilməz.")
+            image_bytes.append(raw)
+            mime_type = image.get("mime") if isinstance(image, dict) else None
+            mime_type = str(mime_type or "")
+            if not mime_type.startswith("image/"):
+                mime_type = _image_mime_type(raw)
+            image_parts.append({
+                "type": "image_url",
+                "image_url": {
+                    "url": f"data:{mime_type};base64,{base64.b64encode(raw).decode('ascii')}"
+                },
+            })
+
+        if image_bytes and provider_mode == PROVIDER_LOCAL:
+            if not _is_ollama_vision_model(model_name):
+                answer = (
+                    "Bu Ollama modeli şəkil təhlilini dəstəkləmir. Zəhmət olmasa Gemini API "
+                    "və ya vision dəstəkləyən Ollama modelinə (məsələn, llava, gemma3 və ya qwen2.5vl) keçin."
+                )
+                _record({
+                    "step_number": 1,
+                    "type": "final_answer",
+                    "name": "assistant",
+                    "arguments": {},
+                    "result_preview": _preview(answer),
+                })
+                return answer, None, trace
+            answer = _ollama_image_chat(question, image_bytes, model_name)
+            _record({
+                "step_number": 1,
+                "type": "final_answer",
+                "name": "assistant",
+                "arguments": {},
+                "result_preview": _preview(answer),
+            })
+            return answer, None, trace
+
+        skill_texts = []
+        for skill_name in ("adhoc-qa", "dynamic-analysis"):
+            skill_text = TOOL_FUNCTIONS["load_skill"](skill_name)
+            if _status(skill_text) == "error":
+                raise ValueError(skill_text)
+            skill_texts.append(f"## {skill_name}\n{skill_text}")
+            _record({
+                "step_number": len(trace) + 1,
+                "type": "skill_loaded",
+                "name": skill_name,
+                "arguments": {},
+                "result_preview": _preview(skill_text),
+            })
+
+        provider = _provider_config(provider_mode, model_name, api_key, custom_provider)
+        client = OpenAI(
+            base_url=provider["base_url"],
+            api_key=provider["api_key"],
+            timeout=180.0 if provider_mode == PROVIDER_LOCAL else 60.0,
+            max_retries=1,
+        )
+        pending_models = list(dict.fromkeys([provider["model"]] + list(provider.get("fallback_models") or [])))
+
+        def _call(request):
+            while True:
+                try:
+                    return client.chat.completions.create(**request)
+                except Exception as exc:
+                    if _is_model_fallback_error(exc) and len(pending_models) > 1:
+                        pending_models.pop(0)
+                        provider["model"] = pending_models[0]
+                        request["model"] = provider["model"]
+                        continue
+                    raise
+
+        memory_block = _conversation_memory_block(conversation_history)
+        user_content = (
+            f"{memory_block}{_workbook_context_block(source_path)}İstifadəçi sualı: {question}\n"
+            f"Dataset yolu: {source_path}\n"
+            "Mövcud sütun adlarını alət nəticəsindən yoxla."
+        )
+        if image_parts:
+            user_content = [{"type": "text", "text": user_content}, *image_parts]
+        messages = [
+            {
+                "role": "system",
+                "content": CHAT_AGENT_SYSTEM_PROMPT + "\n\nYÜKLƏNMİŞ SKILL TƏLİMATLARI:\n" + "\n\n".join(skill_texts)[:20000],
+            },
+            {
+                "role": "user",
+                "content": user_content,
+            },
+        ]
+        tool_request = {
+            "model": provider["model"],
+            "messages": messages,
+            "temperature": 0.0,
+            "tools": CHAT_AGENT_TOOL_SCHEMAS,
+            "tool_choice": "auto",
+        }
+        allowed = {"query_dataframe", "run_python_analysis"}
+        tool_payload = None
+
+        for tool_round in range(2):
+            response = _call(tool_request)
+            assistant_message = response.choices[0].message
+            calls = assistant_message.tool_calls or []
+            if not calls:
+                if tool_round == 0:
+                    messages.append({"role": "assistant", "content": assistant_message.content or ""})
+                    messages.append({
+                        "role": "user",
+                        "content": "Yalnız bir alət çağır: query_dataframe və ya run_python_analysis.",
+                    })
+                    continue
+                break
+
+            serialized_calls = []
+            for call in calls:
+                serialized_call = {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.function.name,
+                        "arguments": call.function.arguments or "{}",
+                    },
+                }
+                extra_content = _tool_call_extra_content(call)
+                if extra_content:
+                    serialized_call["extra_content"] = extra_content
+                serialized_calls.append(serialized_call)
+            messages.append({
+                "role": "assistant",
+                "content": assistant_message.content or "",
+                "tool_calls": serialized_calls,
+            })
+
+            executed = False
+            for call in calls:
+                tool_name = call.function.name
+                arguments = _normalize_arguments(_decode_arguments(call.function.arguments), tool_name)
+                if tool_name not in allowed:
+                    result = _json_error(f"Bu rejimdə icazəli alətlər: {', '.join(sorted(allowed))}.", tool_name)
+                elif "__parse_error__" in arguments:
+                    result = _json_error(
+                        f"Alət arqumentləri etibarlı JSON deyil: {arguments['__parse_error__']}",
+                        tool_name,
+                    )
+                elif executed:
+                    result = _json_error("Hər addımda yalnız bir alət icra olunur.", tool_name)
+                else:
+                    arguments["file_path"] = source_path
+                    result = _invoke(tool_name, arguments, source_path)
+                    executed = True
+                    try:
+                        tool_payload = json.loads(result)
+                    except (TypeError, ValueError):
+                        tool_payload = None
+                _record({
+                    "step_number": len(trace) + 1,
+                    "type": "tool_call",
+                    "name": tool_name,
+                    "arguments": arguments,
+                    "result_preview": _preview(result),
+                })
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+
+            if not executed:
+                break
+            payload_status = tool_payload.get("status") if isinstance(tool_payload, dict) else None
+            if payload_status == "success" or tool_name == "query_dataframe":
+                break
+            messages.append({
+                "role": "user",
+                "content": "Alət xətası verdi. Dəqiq traceback-i oxu, kodu düzəlt və run_python_analysis ilə bir dəfə yenidən cəhd et.",
+            })
+
+        final_response = _call({
+            "model": provider["model"],
+            "messages": messages,
+            "temperature": 0.0,
+        })
+        answer = (final_response.choices[0].message.content or "").strip()
+        if not answer:
+            answer = _chat_fallback(question, tool_payload)
+        _record({
+            "step_number": len(trace) + 1,
+            "type": "final_answer",
+            "name": "assistant",
+            "arguments": {},
+            "result_preview": _preview(answer),
+        })
+        return answer, tool_payload, trace
+    except Exception as exc:
+        error = _redact_secret(exc, api_key)
+        if attachments and provider_mode == PROVIDER_BYOK and custom_provider == "OpenRouter":
+            message = (
+                "Bu OpenRouter modelində şəkil emalı alınmadı. Zəhmət olmasa Gemini API "
+                f"və ya vision dəstəkləyən Ollama modelinə keçin.\n\n`{type(exc).__name__}: {error}`"
+            )
+        else:
+            message = f"## Chat xətası\n\n`{type(exc).__name__}: {error}`"
+        _record({
+            "step_number": len(trace) + 1,
+            "type": "final_answer",
+            "name": "error",
+            "arguments": {},
+            "result_preview": _preview(message),
+        })
+        return message, None, trace
