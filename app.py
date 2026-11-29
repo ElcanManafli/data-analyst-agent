@@ -645,6 +645,8 @@ def _write_agent_progress(status_container, step_lines, event):
         line = "✅ Agent cavabı hazırdır"
     else:
         return
+    if step_lines and step_lines[-1] == line:
+        return
     step_lines.append(line)
     status_container.write(line)
 

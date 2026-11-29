@@ -763,24 +763,45 @@ def _audit_transform(frame, add_audit_flag=True):
         and column not in date_columns
         and not str(column).lower().startswith("audit_flag")
     ]
-    category_suggestions = _category_suggestions(original, text_columns)
+    standardized_text = {}
+    for column in text_columns:
+        string_values = original[column].map(
+            lambda value: value if isinstance(value, str) else None
+        )
+        standardized_text[column] = string_values.str.strip().str.title()
+
+    suggestion_frame = original.copy(deep=True)
+    for column, standardized in standardized_text.items():
+        suggestion_frame[column] = [
+            standardized.iloc[row_index] if isinstance(value, str) else value
+            for row_index, value in enumerate(original[column].tolist())
+        ]
+
+    category_suggestions = _category_suggestions(suggestion_frame, text_columns)
     for column in text_columns:
         canonical_values = category_suggestions.get(column, {})
+        standardized = standardized_text[column]
+        is_category = bool(CATEGORY_NAME_PATTERN.search(str(column)))
         converted = []
         for row_index, value in enumerate(original[column].tolist()):
             if isinstance(value, str):
-                cleaned = value.strip()
-                converted.append(cleaned)
-                if cleaned != value:
-                    record(row_index, column, "TEXT_TRIMMED", value, cleaned)
+                trimmed = value.strip()
+                cleaned = standardized.iloc[row_index]
+                if trimmed != value:
+                    record(row_index, column, "TEXT_TRIMMED", value, trimmed)
+                if cleaned != trimmed:
+                    record(row_index, column, "TEXT_CASE_STANDARDIZED", trimmed, cleaned)
+                if is_category and cleaned != value:
+                    flags[row_index].add("CATEGORY_INCONSISTENCY")
                 canonical = canonical_values.get(cleaned, cleaned)
+                converted.append(canonical)
                 if canonical != cleaned:
                     flags[row_index].add("CATEGORY_INCONSISTENCY")
                     record(
                         row_index,
                         column,
                         "CATEGORY_INCONSISTENCY",
-                        value,
+                        cleaned,
                         canonical,
                         "CATEGORY_INCONSISTENCY",
                     )
