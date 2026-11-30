@@ -37,7 +37,11 @@ def append_trace(
         "transport": str(transport),
         "status": normalized_status,
         "duration_ms": round(float(duration_ms), 1),
-        "details": _truncate(details),
+        "details": (
+            str(details or "").strip()
+            if normalized_status == "ERROR"
+            else _truncate(details)
+        ),
     }
     with _TRACE_LOCK:
         event["step_id"] = len(trace_list) + 1
@@ -106,7 +110,8 @@ def trace_step(trace_list: MutableSequence[dict], agent: str, action: str, trans
     finally:
         elapsed = (datetime.now() - started).total_seconds() * 1000.0
         event["duration_ms"] = round(elapsed, 1)
-        event["details"] = _truncate(event.get("details", ""))
+        if event.get("status") != "ERROR":
+            event["details"] = _truncate(event.get("details", ""))
         with _TRACE_LOCK:
             event["step_id"] = len(trace_list) + 1
             trace_list.append(dict(event))

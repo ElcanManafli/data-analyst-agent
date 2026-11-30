@@ -2,13 +2,14 @@ import ast
 import base64
 import json
 import os
+import traceback
 from pathlib import Path
 
 import requests
 from dotenv import load_dotenv
 from openai import OpenAI
 
-from tools import TOOL_FUNCTIONS, TOOL_SCHEMAS, get_workbook_context
+from tools import TOOL_FUNCTIONS, TOOL_SCHEMAS, get_dataframe_columns, get_workbook_context
 
 OLLAMA_BASE_URL = "http://localhost:11434/v1"
 OLLAMA_HEALTH_URL = "http://localhost:11434"
@@ -48,6 +49,16 @@ Tapşırığın: cədvəl dataset-ini profilləşdirmək, bütün ilkin sətirl�
 - adhoc-qa: Təmizlənmiş dataset üzərində təhlükəsiz, strukturlaşdırılmış əlavə sual-cavab sorğuları icra et; əsas hesabat axınında istifadə olunmur.
 - dynamic-analysis: Xüsusi valyuta çevrilməsi, custom KPI, custom Plotly qrafiki və slicer cədvəli üçün məhdud Python/Pandas kodu yaz.
 
+ÇOXADDIMLI PLAN VƏ DATAFRAME VƏZİYYƏTİ:
+- İstifadəçi bir neçə əməliyyat istəsə (məsələn: yeni sütun yarat -> həmin sütun üzrə KPI hesabla -> qrafik qur), cavab verməzdən əvvəl qısa nömrəli plan qur və hər assistant mesajında yalnız bir addım icra et.
+- Yeni hesablanmış sütun və ya dəyişdirilmiş dataset tələb olunursa `run_python_analysis(..., persist_dataframe=true)` çağır. Nəticədəki `persisted_dataframe` yolunu və `dataframe_columns` siyahısını yadda saxla; sonrakı KPI, sorğu və hesabat addımlarında həmin yolu `file_path` kimi istifadə et.
+- Hər alət nəticəsində `columns`, `dtypes`, `available_columns` və `resolved_columns` sahələrini yoxla; sütun adını təxmin etmə.
+
+DAX / POWER QUERY / SQL TƏRCÜMƏSİ:
+- DAX, Power Query M və SQL mətnini olduğu kimi icra etməyə çalışma. Onları Pandas əməliyyatlarına, strukturlaşdırılmış `query_dataframe` filtrinə və ya məhdud `run_python_analysis` koduna tərcümə et.
+- Sütun adlarında böyük-kiçik hərf, boşluq, alt xətt və yazılış fərqlərini nəzərə al. Alət səhv sütun qaytararsa `available_columns` və `Nearest matches` siyahısından düzgün adı seç.
+- SQL/DAX semantikasını qoruyaraq filtrləri, qruplaşdırmanı, ölçüləri və tarix məntiqini ekvivalent Pandas kimi qur. Raw SQL/DuckDB icrası yalnız mühitdə açıq dəstəklənirsə istifadə oluna bilər.
+
 MƏCBURİ İŞ AXINI (addımları ötürmə və sıralamanı dəyişmə):
 1. Hər addımda əvvəlcə uyğun skill adı ilə load_skill çağır və SKILL.md mətnini oxu.
 2. Sonra uyğun Python alətini çağır:
@@ -55,7 +66,7 @@ MƏCBURİ İŞ AXINI (addımları ötürmə və sıralamanı dəyişmə):
    power-query-clean -> profile_and_clean_data(mode="clean") (sətir silmə, dəyər doldurma və ya ilkin dəyərləri əvəz etmə)
    kpi-anomaly -> analyze_kpis_and_anomalies(file_path="outputs/cleaned_data.csv")
     bi-dashboard -> generate_bi_outputs(file_path="outputs/cleaned_data.csv", executive_summary=...)
-   İstifadəçi xüsusi hesablama/qayda/qrafik istəyərsə, bi-dashboard addımından əvvəl dynamic-analysis -> run_python_analysis(file_path="outputs/cleaned_data.csv", python_code=...) çağır.
+   İstifadəçi xüsusi hesablama/qayda/qrafik istəyərsə, KPI və ya bi-dashboard addımından əvvəl dynamic-analysis -> run_python_analysis(file_path="outputs/cleaned_data.csv", python_code=..., persist_dataframe=true) çağır; yeni sütunlar növbəti addımlarda həmin nəticənin persisted_dataframe yolundan oxunmalıdır.
 3. Növbəti alətə keçməzdən əvvəl hər nəticəni oxu. Alətlər JSON mətn qaytarır.
 
 4. executive_summary Azərbaycan dilində, qısa Markdown başlığı və maksimum 3 marker bəndindən ibarət olsun: birinci bənd əsas biznes nəticəsini və rəqəmi, ikinci bənd ən vacib anomaliyanı və biznes təsirini, üçüncü bənd dəqiq 2 konkret növbəti addımı (`1) ... 2) ...`) versin. Hər bənd bir cümlə, vacib rəqəm qalın. Giriş cümləsi, filler (`Əlbəttə`, `Analiz etdim`, `Aşağıda`, `Nəticə olaraq`), emoji, raw sütun adı, Audit Flag kodu, fayl yolu və texniki jarqon yazma. Sətir silindiyini və ya dəyərlərin doldurulduğunu iddia etmə.
@@ -65,7 +76,7 @@ MƏCBURİ İŞ AXINI (addımları ötürmə və sıralamanı dəyişmə):
 ETİBARLILIQ QAYDALARI:
 - Hər assistant mesajında yalnız BİR alət çağırışı et. JSON arqumentini mətn kimi deyil, obyekt kimi ötür.
 - Schema-dakı alət və arqument adlarından istifadə et.
-- Alət status="error" qaytararsa, xətanı oxu və arqumentləri düzəlt; eyni uğursuz çağırışı iki dəfədən artıq təkrarlama.
+- Alət status="error" qaytararsa, `error`, `traceback`, `exception_type`, `available_columns` və `Nearest matches` məlumatını oxu; arqumentləri düzəlt və ən çox 3 cəhd et. Eyni uğursuz çağırışı olduğu kimi təkrarlama.
 - Məlumat, rəqəm, fayl yolu və ya skill uydurma; əsas hesabat axınında dörd mərhələ alətindən, lazım olduqda isə dynamic-analysis alətindən istifadə et.
 - Eyni aləti eyni arqumentlərlə təkrarlama.
 - Yekun cavabdan sonra dayan."""
@@ -76,7 +87,7 @@ SYSTEM_PROMPT += (
     "faylı özü yazma və təsdiqdən əvvəl yazıldığını demə."
 )
 
-ADHOC_QA_SYSTEM_PROMPT = """Sən BI məlumat sorğusu köməkçisən. Yalnız Azərbaycan dilində cavab ver. Hər sual üçün əvvəlcə sənə verilmiş `adhoc-qa` skill təlimatlarını oxu, sonra yalnız `query_dataframe` alətini çağır. Alət nəticəsindəki dəqiq rəqəmlərdən, sütun adlarından və sətir saylarından istifadə et. Heç vaxt `eval`, `exec` və ya ixtiyari Python kodu icra etmə; yalnız strukturlaşdırılmış filtr/qruplaşdırma/aggregasiya arqumentləri ötür. Alət uğursuz olarsa xətanı sadə Azərbaycan dilində izah et və uydurma rəqəm vermə. Cavab qısa, 2–4 marker bənd olsun; vacib rəqəmləri qalın göstər. Giriş/filler, emoji, raw sütun adı və Audit Flag kodu işlətmə. Cavabın ən sonunda `Fərziyyələr:` başlığı ilə istifadə olunan qayda/məzənnəni açıqça yaz; yoxdursa `Fərziyyələr: yoxdur` yaz və fərqli dəyər tələb edilə biləcəyini qeyd et."""
+ADHOC_QA_SYSTEM_PROMPT = """Sən BI məlumat sorğusu köməkçisən. Yalnız Azərbaycan dilində cavab ver. Hər sual üçün əvvəlcə sənə verilmiş `adhoc-qa` skill təlimatlarını oxu, sonra yalnız `query_dataframe` alətini çağır. Alət nəticəsindəki dəqiq rəqəmlərdən, sütun adlarından və sətir saylarından istifadə et. Heç vaxt `eval`, `exec` və ya ixtiyari Python kodu icra etmə; yalnız strukturlaşdırılmış filtr/qruplaşdırma/aggregasiya arqumentləri ötür. Alət uğursuz olarsa `error`, `traceback` və `available_columns` məlumatını oxu, sütun adını düzəlt və ən çox 3 cəhd et; uydurma rəqəm vermə. DAX, Power Query M və SQL mətnini raw icra etmə; onları `query_dataframe` filtrinə və ya ekvivalent Pandas əməliyyatına tərcümə et. Sütun adlarında böyük-kiçik hərf, boşluq və yazılış fərqlərini nəzərə al. Cavab qısa, 2–4 marker bənd olsun; vacib rəqəmləri qalın göstər. Giriş/filler, emoji, raw sütun adı və Audit Flag kodu işlətmə. Cavabın ən sonunda `Fərziyyələr:` başlığı ilə istifadə olunan qayda/məzənnəni açıqça yaz; yoxdursa `Fərziyyələr: yoxdur` yaz və fərqli dəyər tələb edilə biləcəyini qeyd et."""
 
 ADHOC_QA_TOOL_SCHEMAS = [
     schema
@@ -84,7 +95,10 @@ ADHOC_QA_TOOL_SCHEMAS = [
     if schema.get("function", {}).get("name") == "query_dataframe"
 ]
 
-CHAT_AGENT_SYSTEM_PROMPT = """Sən Avtonom BI Agentinin chat rejimisən. Yalnız Azərbaycan dilində cavab ver. `adhoc-qa` və `dynamic-analysis` skill təlimatları sənə verilib. Sadə filtr/sayma/sıralama üçün `query_dataframe`, xüsusi qayda, valyuta çevrilməsi, custom KPI və ya Plotly qrafiki üçün `run_python_analysis` alətini seç. Hər sual üçün ən az bir alət çağır; alətin qaytardığı dəqiq rəqəmlərdən istifadə et, uydurma nəticə vermə. `run_python_analysis` traceback qaytararsa, kodu düzəldib ən çox bir dəfə yenidən cəhd et. Əvvəlki söhbət yaddaşı verilərsə, \"indi\", \"əvvəlki\", \"məzənnəni dəyiş\" kimi istinadları həmin kontekstə görə şərh et. Cavab qısa, 2–4 yığcam marker bənd olsun; vacib rəqəmləri qalın göstər. `Əlbəttə`, `Analiz etdim`, `Aşağıda`, `Nəticə olaraq` kimi giriş/filler, emoji, raw sütun adı və Audit Flag kodu işlətmə. Cavabın ən sonunda `Fərziyyələr:` başlığı ilə istifadə olunan məzənnə/qaydaları açıqça yaz (məsələn, `1 USD = 1.70 AZN, 1 EUR = 1.85 AZN`); fərziyyə yoxdursa `Fərziyyələr: yoxdur` yaz və fərqli məzənnə/qayda tələb edilə biləcəyini qeyd et."""
+CHAT_AGENT_SYSTEM_PROMPT = """Sən Avtonom BI Agentinin chat rejimisən. Yalnız Azərbaycan dilində cavab ver. `adhoc-qa` və `dynamic-analysis` skill təlimatları sənə verilib. Sadə filtr/sayma/sıralama üçün `query_dataframe`, xüsusi qayda, valyuta çevrilməsi, custom KPI və ya Plotly qrafiki üçün `run_python_analysis` alətini seç. Hər sual üçün ən az bir alət çağır; alətin qaytardığı dəqiq rəqəmlərdən istifadə et, uydurma nəticə vermə.
+Bir neçə ardıcıl əməliyyat tələb olunarsa qısa nömrəli plan qur və hər addımda yalnız bir alət çağır. Yeni sütun yaradılarsa `run_python_analysis(..., persist_dataframe=true)` çağır və nəticədəki `persisted_dataframe` yolunu növbəti `query_dataframe`/`run_python_analysis` addımında `file_path` kimi istifadə et. `dataframe_columns` və `available_columns` siyahılarını yoxla; sütun adını təxmin etmə.
+DAX, Power Query M və SQL-i raw icra etmə; onları Pandas əməliyyatlarına və ya strukturlaşdırılmış `query_dataframe` filtrinə tərcümə et. Sütun adlarında böyük-kiçik hərf, boşluq və yazılış fərqlərini nəzərə al.
+`run_python_analysis` xətası qaytararsa `traceback`, `exception_type`, `available_columns` və `Nearest matches` məlumatını oxu, kodu düzəlt və ən çox 3 cəhd et. Əvvəlki söhbət yaddaşı verilərsə, \"indi\", \"əvvəlki\", \"məzənnəni dəyiş\" kimi istinadları həmin kontekstə görə şərh et. Cavab qısa, 2–4 yığcam marker bənd olsun; vacib rəqəmləri qalın göstər. `Əlbəttə`, `Analiz etdim`, `Aşağıda`, `Nəticə olaraq` kimi giriş/filler, emoji, raw sütun adı və Audit Flag kodu işlətmə. Cavabın ən sonunda `Fərziyyələr:` başlığı ilə istifadə olunan məzənnə/qaydaları açıqça yaz (məsələn, `1 USD = 1.70 AZN, 1 EUR = 1.85 AZN`); fərziyyə yoxdursa `Fərziyyələr: yoxdur` yaz və fərqli məzənnə/qayda tələb edilə biləcəyini qeyd et."""
 
 SAVE_TO_OBSIDIAN_TOOL_SCHEMA = {
     "type": "function",
@@ -224,8 +238,15 @@ def _normalize_arguments(arguments, tool_name):
     return normalized
 
 
-def _json_error(message, tool_name=None):
-    return json.dumps({"status": "error", "tool": tool_name, "error": message}, ensure_ascii=False)
+def _json_error(message, tool_name=None, traceback_text=None, available_columns=None, exception_type=None):
+    payload = {"status": "error", "tool": tool_name, "error": message}
+    if exception_type:
+        payload["exception_type"] = str(exception_type)
+    if traceback_text:
+        payload["traceback"] = str(traceback_text)
+    if available_columns:
+        payload["available_columns"] = [str(column) for column in available_columns]
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def _preview(result, limit=700):
@@ -302,6 +323,8 @@ def _new_state():
         "finalize_retries": 0,
         "clean_summary": None,
         "kpi_payload": None,
+        "active_data_path": None,
+        "dataframe_columns": [],
     }
 
 
@@ -342,26 +365,56 @@ def _validate_call(tool_name, arguments, state):
     return None
 
 
-def _invoke(tool_name, arguments, file_path):
+def _tool_file_path(tool_name, arguments, default_path, state=None):
+    requested = str(arguments.get("file_path") or "").strip()
+    active_path = (state or {}).get("active_data_path")
+    if active_path and tool_name in (
+        "analyze_kpis_and_anomalies",
+        "generate_bi_outputs",
+        "query_dataframe",
+        "run_python_analysis",
+    ):
+        return active_path
+    return requested or default_path
+
+
+def _remember_dataframe_state(state, tool_name, arguments, parsed_result):
+    if not isinstance(parsed_result, dict):
+        return
+    if tool_name == "profile_and_clean_data" and arguments.get("mode") == "clean":
+        output_path = str(parsed_result.get("output_path") or "").strip()
+        if output_path:
+            state["active_data_path"] = output_path
+    elif tool_name == "run_python_analysis":
+        columns = parsed_result.get("dataframe_columns") or []
+        if columns:
+            state["dataframe_columns"] = [str(column) for column in columns]
+        persisted_path = str(parsed_result.get("persisted_dataframe") or "").strip()
+        if persisted_path:
+            state["active_data_path"] = persisted_path
+
+
+def _invoke(tool_name, arguments, file_path, state=None):
     if tool_name == "save_to_obsidian":
         return _pending_obsidian_result(arguments)
     if tool_name == "load_skill":
         return TOOL_FUNCTIONS[tool_name](arguments.get("skill_name", ""))
+    resolved_path = _tool_file_path(tool_name, arguments, file_path, state)
     if tool_name == "profile_and_clean_data":
         return TOOL_FUNCTIONS[tool_name](
-            arguments.get("file_path") or file_path,
+            resolved_path,
             arguments.get("mode", "profile"),
         )
     if tool_name == "analyze_kpis_and_anomalies":
-        return TOOL_FUNCTIONS[tool_name](arguments.get("file_path") or "outputs/cleaned_data.csv")
+        return TOOL_FUNCTIONS[tool_name](resolved_path)
     if tool_name == "generate_bi_outputs":
         return TOOL_FUNCTIONS[tool_name](
-            arguments.get("file_path") or "outputs/cleaned_data.csv",
+            resolved_path,
             arguments.get("executive_summary", ""),
         )
     if tool_name == "query_dataframe":
         return TOOL_FUNCTIONS[tool_name](
-            arguments.get("file_path") or file_path,
+            resolved_path,
             arguments.get("filter_expr", ""),
             arguments.get("group_by"),
             arguments.get("metric_col"),
@@ -371,8 +424,9 @@ def _invoke(tool_name, arguments, file_path):
         )
     if tool_name == "run_python_analysis":
         return TOOL_FUNCTIONS[tool_name](
-            arguments.get("file_path") or file_path,
+            resolved_path,
             arguments.get("python_code", ""),
+            arguments.get("persist_dataframe", False),
         )
     return _json_error(f"Dəstəklənməyən alət: '{tool_name}'.", tool_name)
 
@@ -394,6 +448,8 @@ def _finalization_message(state):
         "Audit Flag kodu, fayl yolu və texniki jarqon işlətmə; uzun abzas yazma.\n"
         "Yalnız bu yoxlanmış rəqəmlərdən istifadə et:\n"
         + json.dumps(verified, indent=2, ensure_ascii=False)
+        + f"\nAktiv dataframe: {state.get('active_data_path') or 'outputs/cleaned_data.csv'}"
+        + f"\nAktiv dataframe sütunları: {json.dumps(state.get('dataframe_columns') or [], ensure_ascii=False)}"
         + "\nÇıxış faylları: outputs/cleaned_data.csv, outputs/audit_log.csv, outputs/audit_verification.json, "
         "outputs/charts.json, outputs/dashboard.html, outputs/final_report.md, outputs/executive_report.xlsx, outputs/custom_chart.json"
     )
@@ -772,6 +828,8 @@ def run_bi_agent(
             "type": "provider_error",
             "name": "provider_configuration",
             "arguments": {"provider_mode": provider_mode},
+            "result": message,
+            "traceback": traceback.format_exc(),
             "result_preview": _preview(message),
         })
         _notify_step("failed", name="provider_configuration")
@@ -833,6 +891,8 @@ def run_bi_agent(
                 "type": "final_answer",
                 "name": "connection_error",
                 "arguments": {},
+                "result": message,
+                "traceback": traceback.format_exc(),
                 "result_preview": _preview(message),
             })
             _notify_step("failed", name="connection_error")
@@ -847,6 +907,7 @@ def run_bi_agent(
                 "type": "final_answer",
                 "name": "assistant",
                 "arguments": {},
+                "result": final_answer,
                 "result_preview": _preview(final_answer),
             })
             _notify_step("complete", name="assistant")
@@ -889,17 +950,27 @@ def run_bi_agent(
                     "Only one tool call may execute per assistant message. "
                     "Inspect the previous tool result, then issue the next call separately."
                 )
-            if repeats >= 3:
+            if repeats > 3:
                 validation_error = "This identical tool call has already been attempted 3 times. Stop retrying and give the final answer."
             if validation_error:
                 result = _json_error(validation_error, tool_name)
             else:
                 try:
-                    result = _invoke(tool_name, arguments, source_path)
+                    result = _invoke(tool_name, arguments, source_path, state)
                 except Exception as exc:
+                    traceback.print_exc()
+                    try:
+                        available_columns = get_dataframe_columns(
+                            _tool_file_path(tool_name, arguments, source_path, state)
+                        )
+                    except Exception:
+                        available_columns = None
                     result = _json_error(
                         f"Alət icrası zamanı gözlənilməz {type(exc).__name__}: {exc}",
                         tool_name,
+                        traceback.format_exc(),
+                        available_columns,
+                        type(exc).__name__,
                     )
 
             parsed_result = None
@@ -946,12 +1017,14 @@ def run_bi_agent(
                     state["kpi_payload"] = parsed_result
                 elif tool_name == "generate_bi_outputs":
                     state["report_done"] = True
+                _remember_dataframe_state(state, tool_name, arguments, parsed_result)
 
             _record({
                 "step_number": iteration,
                 "type": "skill_loaded" if tool_name == "load_skill" else "tool_call",
                 "name": tool_name,
                 "arguments": arguments,
+                "result": result,
                 "result_preview": _preview(result),
             })
             if not _succeeded(tool_name, result):
@@ -966,6 +1039,7 @@ def run_bi_agent(
                     "type": "final_answer",
                     "name": "assistant",
                     "arguments": {},
+                    "result": final_answer,
                     "result_preview": _preview(final_answer),
                 })
                 _notify_step("complete", name="assistant")
@@ -983,10 +1057,25 @@ def run_bi_agent(
         "type": "final_answer",
         "name": "assistant",
         "arguments": {},
+        "result": final_answer,
         "result_preview": _preview(final_answer),
     })
     _notify_step("complete", name="assistant")
     return final_answer, trace
+
+
+def _fallback_error_lines(payload, lines):
+    if not isinstance(payload, dict):
+        return
+    error = payload.get("error")
+    if error:
+        lines.append(f"**Alət xətası:** `{error}`")
+    columns = payload.get("available_columns") or []
+    if columns:
+        lines.append("Mövcud sütunlar: `" + ", ".join(str(column) for column in columns[:40]) + "`")
+    error_trace = payload.get("traceback")
+    if error_trace:
+        lines.append("**Traceback:**\n```\n" + str(error_trace).strip()[:4000] + "\n```")
 
 
 def _adhoc_qa_fallback(question, payload):
@@ -994,17 +1083,18 @@ def _adhoc_qa_fallback(question, payload):
     if isinstance(payload, dict):
         summary = payload.get("summary") or {}
         if isinstance(summary, dict) and summary:
-            key, value = next(iter(summary.items()))
-            lines.append(f"**Nəticə:** `{key}` = **{value}**")
+            for key, value in list(summary.items())[:6]:
+                lines.append(f"**Nəticə:** `{key}` = **{value}**")
         matched = payload.get("rows_matched")
         total = payload.get("rows_total")
         if matched is not None and total is not None:
             lines.append(f"Uyğun sətirlər: **{matched} / {total}**")
         rows = payload.get("rows") or []
-        if rows:
-            lines.append("İlk nəticə: `" + json.dumps(rows[0], ensure_ascii=False) + "`")
+        for row in rows[:3]:
+            lines.append("Nəticə: `" + json.dumps(row, ensure_ascii=False)[:700] + "`")
         if payload.get("truncated"):
             lines.append("Nəticələr göstərilən limitlə qısaldılıb.")
+        _fallback_error_lines(payload, lines)
     if len(lines) == 1:
         lines.append("Dataset üzərində etibarlı nəticə alınmadı.")
     return "\n".join(lines)
@@ -1107,6 +1197,7 @@ def run_adhoc_qa(
                 "type": "final_answer",
                 "name": "assistant",
                 "arguments": {},
+                "result": message,
                 "result_preview": _preview(message),
             })
             return message, None
@@ -1158,6 +1249,7 @@ def run_adhoc_qa(
                 "type": "tool_call",
                 "name": tool_name,
                 "arguments": arguments,
+                "result": result,
                 "result_preview": _preview(result),
             })
             messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
@@ -1169,6 +1261,7 @@ def run_adhoc_qa(
                 "type": "final_answer",
                 "name": "assistant",
                 "arguments": {},
+                "result": message,
                 "result_preview": _preview(message),
             })
             return message, tool_payload
@@ -1181,6 +1274,7 @@ def run_adhoc_qa(
             })
             answer = (final_response.choices[0].message.content or "").strip()
         except Exception:
+            traceback.print_exc()
             answer = ""
         if not answer:
             answer = _adhoc_qa_fallback(question, tool_payload)
@@ -1189,10 +1283,12 @@ def run_adhoc_qa(
             "type": "final_answer",
             "name": "assistant",
             "arguments": {},
+            "result": answer,
             "result_preview": _preview(answer),
         })
         return answer, tool_payload
     except Exception as exc:
+        traceback.print_exc()
         error = _redact_secret(exc, api_key)
         message = f"## Sual-cavab xətası\n\n`{type(exc).__name__}: {error}`"
         _record({
@@ -1200,6 +1296,8 @@ def run_adhoc_qa(
             "type": "final_answer",
             "name": "error",
             "arguments": {},
+            "result": message,
+            "traceback": traceback.format_exc(),
             "result_preview": _preview(message),
         })
         return message, None
@@ -1210,14 +1308,21 @@ def _chat_fallback(question, payload):
     if isinstance(payload, dict):
         summary = payload.get("result_summary") or payload.get("summary")
         if isinstance(summary, dict) and summary:
-            lines.append("**Nəticə:** " + json.dumps(summary, ensure_ascii=False)[:700])
+            for key, value in list(summary.items())[:8]:
+                lines.append(f"**Nəticə:** `{key}` = **{value}**")
         elif summary:
             lines.append(f"**Nəticə:** {summary}")
-        rows = (payload.get("result_df") or {}).get("rows") if isinstance(payload.get("result_df"), dict) else payload.get("rows")
-        if rows:
-            lines.append("İlk nəticə: `" + json.dumps(rows[0], ensure_ascii=False) + "`")
-        if payload.get("status") == "error":
-            lines.append("Alət xətası baş verdi; icra izində dəqiq traceback var.")
+        result_df = payload.get("result_df") if isinstance(payload.get("result_df"), dict) else {}
+        rows = result_df.get("rows") or payload.get("rows") or []
+        for row in rows[:3]:
+            lines.append("Nəticə: `" + json.dumps(row, ensure_ascii=False)[:700] + "`")
+        if result_df.get("truncated"):
+            lines.append("Nəticələr göstərilən limitlə qısaldılıb.")
+        if payload.get("stdout"):
+            lines.append("**Kod çıxışı:**\n```\n" + str(payload["stdout"])[:2000] + "\n```")
+        if payload.get("persisted_dataframe"):
+            lines.append(f"**Yadda saxlanan dataframe:** `{payload['persisted_dataframe']}`")
+        _fallback_error_lines(payload, lines)
     if len(lines) == 1:
         lines.append("Dataset üzərində etibarlı nəticə alınmadı.")
     return "\n".join(lines)
@@ -1237,6 +1342,8 @@ def run_chat_request(
 ):
     trace = []
     source_path = str(file_path or "outputs/cleaned_data.csv").replace("\\", "/")
+    chat_state = _new_state()
+    chat_state["active_data_path"] = source_path
 
     def _notify_step(event, **details):
         if callable(on_step):
@@ -1370,8 +1477,8 @@ def run_chat_request(
         allowed = {"query_dataframe", "run_python_analysis", "save_to_obsidian"}
         tool_payload = None
 
-        for tool_round in range(2):
-            _notify_step("planning", step_number=tool_round + 1, total_steps=2)
+        for tool_round in range(3):
+            _notify_step("planning", step_number=tool_round + 1, total_steps=3)
             response = _call(tool_request)
             assistant_message = response.choices[0].message
             calls = assistant_message.tool_calls or []
@@ -1436,13 +1543,14 @@ def run_chat_request(
                 elif executed:
                     result = _json_error("Hər addımda yalnız bir alət icra olunur.", tool_name)
                 else:
-                    arguments["file_path"] = source_path
-                    result = _invoke(tool_name, arguments, source_path)
+                    arguments.setdefault("file_path", source_path)
+                    result = _invoke(tool_name, arguments, source_path, chat_state)
                     executed = True
                     try:
                         tool_payload = json.loads(result)
                     except (TypeError, ValueError):
                         tool_payload = None
+                    _remember_dataframe_state(chat_state, tool_name, arguments, tool_payload)
                 _notify_step(
                     "tool_finish",
                     success=_succeeded(tool_name, result),
@@ -1453,6 +1561,7 @@ def run_chat_request(
                     "type": "tool_call",
                     "name": tool_name,
                     "arguments": arguments,
+                    "result": result,
                     "result_preview": _preview(result),
                 })
                 messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
@@ -1460,11 +1569,26 @@ def run_chat_request(
             if not executed:
                 break
             payload_status = tool_payload.get("status") if isinstance(tool_payload, dict) else None
-            if payload_status == "success" or tool_name in ("query_dataframe", "save_to_obsidian"):
+            if payload_status == "success":
+                if tool_name == "run_python_analysis" and tool_payload.get("persisted_dataframe"):
+                    if tool_round < 2:
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "Dataframe state yeniləndi. Növbəti addımı yalnız "
+                                f"`{tool_payload.get('persisted_dataframe')}` üzərində icra et; "
+                                "lazım deyilsə yekun cavabı yaz."
+                            ),
+                        })
+                        continue
+                    break
                 break
             messages.append({
                 "role": "user",
-                "content": "Alət xətası verdi. Dəqiq traceback-i oxu, kodu düzəlt və run_python_analysis ilə bir dəfə yenidən cəhd et.",
+                "content": (
+                    "Alət xətası verdi. `error`, `traceback`, `available_columns` və "
+                    "`Nearest matches` məlumatını oxu, arqumentləri düzəlt və ən çox 3 cəhd et."
+                ),
             })
 
         final_response = _call({
@@ -1480,11 +1604,13 @@ def run_chat_request(
             "type": "final_answer",
             "name": "assistant",
             "arguments": {},
+            "result": answer,
             "result_preview": _preview(answer),
         })
         _notify_step("complete", name="assistant")
         return answer, tool_payload, trace
     except Exception as exc:
+        traceback.print_exc()
         error = _redact_secret(exc, api_key)
         if attachments and provider_mode == PROVIDER_BYOK and custom_provider == "OpenRouter":
             message = (
@@ -1498,6 +1624,8 @@ def run_chat_request(
             "type": "final_answer",
             "name": "error",
             "arguments": {},
+            "result": message,
+            "traceback": traceback.format_exc(),
             "result_preview": _preview(message),
         })
         _notify_step("failed", name="error")

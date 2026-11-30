@@ -2,6 +2,10 @@
 
 A local-first Business Intelligence (BI) agent that audits messy Excel/CSV datasets, standardizes formatting without dropping rows, calculates KPIs, detects anomalies, generates charts, and exports executive summaries directly to **Obsidian** as Markdown notes.
 
+## Demo
+
+[Watch the project showreel](assets/why_showreel.mp4) — stored in `assets/why_showreel.mp4`.
+
 ## Problem & Who It Helps
 
 Small-to-medium business owners, operations managers, and analysts spend hours manually cleaning inconsistent spreadsheets (mixed category casing, missing values, outlier spikes) before they can even run basic KPI checks or write reports.

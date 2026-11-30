@@ -36,6 +36,7 @@ from agent import (
     run_chat_request,
 )
 from tools import (
+    ANALYSIS_STATE_PATH,
     AUDIT_LOG_PATH,
     AUDIT_VERIFICATION_PATH,
     CHARTS_PATH,
@@ -892,6 +893,7 @@ def _generated_paths(outputs):
         ("dashboard_html", DASHBOARD_PATH),
         ("final_report_md", REPORT_PATH),
         ("executive_report_xlsx", EXCEL_REPORT_PATH),
+        ("analysis_state_csv", ANALYSIS_STATE_PATH),
     ):
         if path.exists():
             paths[key] = _relative_path(path)
@@ -1174,7 +1176,7 @@ def _render_trace(outputs, render_id):
             st.caption(f"{index:02d} · {step.get('type', 'addım')} · {step.get('name', 'unknown')}")
             if step.get("arguments"):
                 st.json(step["arguments"])
-            st.code(str(step.get("result_preview", "")), language="markdown")
+            st.code(str(step.get("result") or step.get("result_preview", "")), language="markdown")
 
 
 def _render_chat_downloads(message, render_id, message_index):
@@ -1231,6 +1233,103 @@ def _render_chat_downloads(message, render_id, message_index):
                 file_name="audit_log.csv",
                 mime="text/csv",
                 key=f"chat_audit_csv_{render_id}_{message_index}",
+                use_container_width=True,
+            )
+
+
+def _persisted_dataframe_path(outputs):
+    trace = outputs.get("trace") if isinstance(outputs, dict) else None
+    for step in reversed(trace or []):
+        if not isinstance(step, dict) or step.get("name") != "run_python_analysis":
+            continue
+        result = step.get("result")
+        if isinstance(result, str):
+            try:
+                result = json.loads(result)
+            except (TypeError, ValueError):
+                continue
+        if not isinstance(result, dict) or result.get("status") != "success":
+            continue
+        raw_path = str(result.get("persisted_dataframe") or "").strip()
+        if not raw_path:
+            continue
+        path = Path(raw_path)
+        if not path.is_absolute():
+            path = (PROJECT_ROOT / path).resolve()
+        if path.is_file():
+            return path
+    return None
+
+
+def _dataframe_excel_bytes(frame, sheet_name="Data"):
+    workbook = io.BytesIO()
+    with pd.ExcelWriter(workbook, engine="openpyxl") as writer:
+        frame.to_excel(writer, sheet_name=sheet_name, index=False)
+    return workbook.getvalue()
+
+
+def _render_persisted_dataframe(outputs, render_id, key_prefix="summary"):
+    path = _persisted_dataframe_path(outputs)
+    if path is None:
+        return
+    try:
+        frame, _ = _read_dataframe(path)
+    except (OSError, ValueError, KeyError, pd.errors.ParserError) as exc:
+        st.error(f"Hesablanmış DataFrame oxunmadı: {exc}")
+        return
+    if frame.empty:
+        return
+
+    cleaned_columns = set()
+    try:
+        cleaned_columns = set(_read_dataframe(DEFAULT_CLEANED)[0].columns)
+    except (OSError, ValueError, KeyError):
+        pass
+    new_columns = [str(column) for column in frame.columns if column not in cleaned_columns]
+
+    st.markdown('<div class="section-label">Hesablanmış DataFrame</div>', unsafe_allow_html=True)
+    with st.expander("Yeni hesablanmış sütunlara bax", expanded=True):
+        caption = (
+            f"{_relative_path(path)} • {len(frame.index):,} sətir, "
+            f"{len(frame.columns):,} sütun"
+        )
+        if new_columns:
+            caption += " • Yeni sütunlar: " + ", ".join(new_columns)
+        st.caption(caption)
+        st.dataframe(
+            frame.head(100),
+            use_container_width=True,
+            height=320,
+            hide_index=True,
+        )
+        if len(frame.index) > 100:
+            st.caption("İlk 100 sətir göstərilir; tam data endirmədə mövcuddur.")
+
+        csv_column, excel_column = st.columns(2, gap="small")
+        try:
+            csv_bytes = path.read_bytes()
+        except OSError as exc:
+            csv_column.error(f"Hesablanmış CSV oxunmadı: {exc}")
+        else:
+            csv_column.download_button(
+                "Hesablanmış Datanı Endir (CSV)",
+                data=csv_bytes,
+                file_name=path.name,
+                mime="text/csv",
+                key=f"persisted_csv_{key_prefix}_{render_id}",
+                use_container_width=True,
+            )
+        try:
+            excel_bytes = _dataframe_excel_bytes(frame, "Analysis_State")
+        except (ImportError, OSError, ValueError) as exc:
+            excel_column.error(f"Hesablanmış data XLSX formatında hazırlana bilmədi: {exc}")
+        else:
+            excel_column.download_button(
+                "Hesablanmış Datanı Endir (XLSX)",
+                data=excel_bytes,
+                file_name=f"{path.stem}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key=f"persisted_xlsx_{key_prefix}_{render_id}",
                 use_container_width=True,
             )
 
@@ -2566,6 +2665,8 @@ with summary_tab:
         with st.container():
             _render_slicer(latest_outputs, render_id)
 
+    _render_persisted_dataframe(latest_outputs, render_id)
+
     if _has_real_outputs(latest_outputs):
         st.markdown('<div class="executive-card">', unsafe_allow_html=True)
         with st.container():
@@ -2638,7 +2739,8 @@ def _append_backend_trace(entry, provider_mode):
     transport = _provider_transport(provider_mode)
     if entry.get("type") in ("provider_error", "final_answer"):
         transport = "Python_Sandbox"
-    status = "ERROR" if "error" in str(entry.get("result_preview", "")).lower() else "SUCCESS"
+    details = entry.get("result") or entry.get("result_preview") or "Tamamlandı"
+    status = "ERROR" if "error" in str(details).lower() else "SUCCESS"
     append_trace(
         st.session_state.agent_traces,
         "BI_Data_Agent",
@@ -2646,7 +2748,7 @@ def _append_backend_trace(entry, provider_mode):
         transport,
         status,
         0.0,
-        entry.get("result_preview") or "Tamamlandı",
+        details,
     )
 
 

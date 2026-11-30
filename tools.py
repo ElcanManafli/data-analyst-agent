@@ -1,5 +1,6 @@
 import ast
 import csv
+import inspect
 import multiprocessing
 import traceback
 from difflib import SequenceMatcher
@@ -42,6 +43,7 @@ REPORT_PATH = OUTPUT_DIR / "final_report.md"
 EXCEL_REPORT_PATH = OUTPUT_DIR / "executive_report.xlsx"
 AUDIT_LOG_PATH = OUTPUT_DIR / "audit_log.csv"
 AUDIT_VERIFICATION_PATH = OUTPUT_DIR / "audit_verification.json"
+ANALYSIS_STATE_PATH = OUTPUT_DIR / "analysis_state.csv"
 DISTRIBUTION_CHART_PNG_PATH = OUTPUT_DIR / "metric_distribution.png"
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -180,8 +182,30 @@ def _dump(payload):
     return json.dumps(_sanitize(payload), indent=2, ensure_ascii=False)
 
 
-def _error(tool_name, message):
-    return _dump({"status": "error", "tool": tool_name, "error": str(message)})
+def _error(tool_name, message, traceback_text=None, available_columns=None, exception_type=None):
+    payload = {"status": "error", "tool": tool_name, "error": str(message)}
+    if exception_type:
+        payload["exception_type"] = str(exception_type)
+    if traceback_text:
+        payload["traceback"] = str(traceback_text)
+    if available_columns:
+        payload["available_columns"] = [str(column) for column in available_columns]
+    return _dump(payload)
+
+
+def _exception_columns(func, args, kwargs):
+    try:
+        bound = inspect.signature(func).bind_partial(*args, **kwargs)
+        file_path = bound.arguments.get("file_path")
+    except (TypeError, ValueError):
+        return None
+    if not file_path or func.__name__ == "load_skill":
+        return None
+    try:
+        frame, _ = _read_dataframe(file_path)
+        return [str(column) for column in frame.columns]
+    except Exception:
+        return None
 
 
 def _guard(func: Callable[P, str]) -> Callable[P, str]:
@@ -190,7 +214,14 @@ def _guard(func: Callable[P, str]) -> Callable[P, str]:
         try:
             return func(*args, **kwargs)
         except Exception as exc:
-            return _error(func.__name__, f"{type(exc).__name__}: {exc}")
+            traceback.print_exc()
+            return _error(
+                func.__name__,
+                f"{type(exc).__name__}: {exc}",
+                traceback.format_exc(),
+                _exception_columns(func, args, kwargs),
+                type(exc).__name__,
+            )
 
     return wrapper
 
@@ -341,6 +372,11 @@ def _read_dataframe(file_path):
     frame.columns = [str(column) for column in frame.columns]
     frame = frame.reset_index(drop=True)
     return frame, path
+
+
+def get_dataframe_columns(file_path):
+    frame, _ = _read_dataframe(file_path)
+    return [str(column) for column in frame.columns]
 
 
 def _numeric_decimal(value):
@@ -1761,6 +1797,7 @@ def _clean_identifier(value):
 
 def _match_dataframe_column(frame, name):
     cleaned = _clean_identifier(name)
+    available = [str(column) for column in frame.columns]
     if cleaned in frame.columns:
         return cleaned
     lowered = cleaned.casefold()
@@ -1771,7 +1808,31 @@ def _match_dataframe_column(frame, name):
     for column in frame.columns:
         if re.sub(r"[^a-z0-9]", "", str(column).casefold()) == normalized:
             return column
-    raise KeyError(f"Column not found: {cleaned}")
+    scored = sorted(
+        (
+            (
+                max(
+                    SequenceMatcher(None, lowered, str(column).casefold()).ratio(),
+                    SequenceMatcher(
+                        None,
+                        normalized,
+                        re.sub(r"[^a-z0-9]", "", str(column).casefold()),
+                    ).ratio(),
+                ),
+                column,
+            )
+            for column in frame.columns
+        ),
+        key=lambda item: item[0],
+        reverse=True,
+    )
+    if scored and scored[0][0] >= 0.78:
+        return scored[0][1]
+    suggestions = ", ".join(str(column) for _, column in scored[:3] if _ > 0)
+    detail = f"Column not found: {cleaned}. Available columns: {', '.join(available)}."
+    if suggestions:
+        detail += f" Nearest matches: {suggestions}."
+    raise KeyError(detail)
 
 
 def _parse_filter_scalar(value):
@@ -2013,6 +2074,7 @@ def query_dataframe(
         "rows_total": source_rows,
         "rows_matched": int(len(filtered)),
         "row_count": int(len(serialized_rows)),
+        "available_columns": [str(column) for column in frame.columns],
         "total_result_rows": total_result_rows,
         "truncated": total_result_rows > len(serialized_rows),
         "columns": [str(column) for column in result.columns],
@@ -2145,7 +2207,7 @@ def _terminate_process(process):
         pass
 
 
-def _dynamic_analysis_worker(code, file_path, result_queue):
+def _dynamic_analysis_worker(code, file_path, result_queue, persist_dataframe=False):
     try:
         import numpy as worker_np
         import pandas as worker_pd
@@ -2165,6 +2227,20 @@ def _dynamic_analysis_worker(code, file_path, result_queue):
         stdout = io.StringIO()
         with redirect_stdout(stdout):
             exec(compile(code, "<dynamic-analysis>", "exec"), sandbox, sandbox)
+
+        working_frame = sandbox.get("df")
+        dataframe_columns = (
+            [str(column) for column in working_frame.columns]
+            if isinstance(working_frame, worker_pd.DataFrame)
+            else []
+        )
+        persisted_path = None
+        if persist_dataframe and isinstance(working_frame, worker_pd.DataFrame):
+            if working_frame.empty:
+                raise ValueError("persist_dataframe=True, but the transformed df is empty.")
+            ANALYSIS_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            working_frame.to_csv(ANALYSIS_STATE_PATH, index=False, encoding="utf-8")
+            persisted_path = _relative(ANALYSIS_STATE_PATH)
 
         summary = sandbox.get("result_summary")
         if summary is not None and not isinstance(summary, (dict, str)):
@@ -2210,21 +2286,36 @@ def _dynamic_analysis_worker(code, file_path, result_queue):
             "truncated": bool(truncated),
             "chart_json": chart_json,
             "stdout": stdout.getvalue().strip() or None,
+            "persisted_dataframe": persisted_path,
+            "dataframe_columns": dataframe_columns,
+            "dataframe_rows": (
+                int(len(working_frame))
+                if isinstance(working_frame, worker_pd.DataFrame)
+                else 0
+            ),
             "variables_set": [
                 name
-                for name in ("result_summary", "result_df", "result_fig")
+                for name in ("result_summary", "result_df", "result_fig", "df")
                 if name in sandbox
             ],
         })
     except BaseException:
+        error_trace = traceback.format_exc()
+        available_columns = []
+        try:
+            available_columns = [str(column) for column in frame.columns]
+        except Exception:
+            pass
         result_queue.put({
             "ok": False,
-            "traceback": traceback.format_exc(),
+            "traceback": error_trace,
+            "available_columns": available_columns,
         })
 
 
-def run_python_analysis(file_path, python_code):
+def run_python_analysis(file_path, python_code, persist_dataframe=False):
     """Execute restricted analytical Python code with a hard 15-second timeout."""
+    persist_dataframe = _query_bool(persist_dataframe, False)
     process = None
     result_queue = None
     try:
@@ -2237,7 +2328,7 @@ def run_python_analysis(file_path, python_code):
         result_queue = context.Queue()
         process = context.Process(
             target=_dynamic_analysis_worker,
-            args=(code, str(path), result_queue),
+            args=(code, str(path), result_queue, persist_dataframe),
             daemon=True,
         )
         process.start()
@@ -2255,6 +2346,7 @@ def run_python_analysis(file_path, python_code):
                     f"Dynamic Python analysis exceeded the {PYTHON_EXECUTION_TIMEOUT_SECONDS}-second "
                     "timeout and the worker was terminated."
                 ),
+                "exception_type": "TimeoutError",
                 "traceback": (
                     f"TimeoutError: execution exceeded {PYTHON_EXECUTION_TIMEOUT_SECONDS} seconds; "
                     "worker process terminated."
@@ -2268,12 +2360,17 @@ def run_python_analysis(file_path, python_code):
 
         if not isinstance(result, dict) or not result.get("ok"):
             error_trace = result.get("traceback") if isinstance(result, dict) else None
+            error_trace = error_trace or "Worker exited without a result payload."
+            last_line = error_trace.strip().splitlines()[-1]
             return _dump({
                 "status": "error",
                 "tool": "run_python_analysis",
                 "source_file": source_file,
-                "error": "Dynamic Python analysis failed; exact traceback below.",
-                "traceback": error_trace or "Worker exited without a result payload.",
+                "error": f"Dynamic Python analysis failed: {last_line}",
+                "exception_type": last_line.split(":", 1)[0].strip() or "WorkerError",
+                "traceback": error_trace,
+                "available_columns": result.get("available_columns") if isinstance(result, dict) else [],
+                "persist_dataframe_requested": persist_dataframe,
             })
 
         chart_path = None
@@ -2299,14 +2396,21 @@ def run_python_analysis(file_path, python_code):
             "custom_chart": chart_path,
             "stdout": result.get("stdout"),
             "variables_set": result.get("variables_set") or [],
+            "persisted_dataframe": result.get("persisted_dataframe"),
+            "dataframe_columns": result.get("dataframe_columns") or [],
+            "dataframe_rows": int(result.get("dataframe_rows") or 0),
             "timeout_seconds": PYTHON_EXECUTION_TIMEOUT_SECONDS,
         })
     except Exception:
+        error_trace = traceback.format_exc()
+        last_line = error_trace.strip().splitlines()[-1]
         return _dump({
             "status": "error",
             "tool": "run_python_analysis",
-            "error": "Dynamic Python analysis failed; exact traceback below.",
-            "traceback": traceback.format_exc(),
+            "error": f"Dynamic Python analysis failed: {last_line}",
+            "exception_type": last_line.split(":", 1)[0].strip() or "ToolError",
+            "traceback": error_trace,
+            "persist_dataframe_requested": persist_dataframe,
         })
     finally:
         _terminate_process(process)
@@ -2428,6 +2532,10 @@ TOOL_SCHEMAS = [
                     "python_code": {
                         "type": "string",
                         "description": "Məhdud sandbox-da icra olunacaq Python kodu. df, pd, np, px, go mövcuddur; result_summary, result_df və result_fig təyin edilə bilər.",
+                    },
+                    "persist_dataframe": {
+                        "type": "boolean",
+                        "description": "Hesablanmış yeni sütunları və ya dəyişdirilmiş df-i növbəti addımlar üçün outputs/analysis_state.csv faylına yaz. Çoxaddımlı hesablamalarda true istifadə et.",
                     },
                 },
                 "required": ["file_path", "python_code"],
