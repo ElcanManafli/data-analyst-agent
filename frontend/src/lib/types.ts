@@ -1,0 +1,80 @@
+export type ColumnProfile = {
+  name: string;
+  dtype: string;
+  kind: string;
+  missing: number;
+  sample: string | null;
+};
+
+export type DatasetMeta = {
+  file_name: string;
+  file_path: string;
+  rows: number;
+  columns: number;
+  size_bytes: number;
+  updated_at: string;
+  column_profiles?: ColumnProfile[];
+  preview_rows?: Record<string, unknown>[];
+};
+
+export type SampleDataset = {
+  id: string;
+  name: string;
+  description: string;
+  path: string;
+  format: string;
+  domain: string;
+  file_path: string;
+  rows: number;
+  columns: number;
+  size_bytes: number;
+  issues?: string[];
+};
+
+export type KPI = {
+  label: string;
+  value: number;
+  display: string;
+  delta: string;
+  tone: "positive" | "negative" | "neutral" | "warning";
+};
+
+export type ChartPoint = { label: string; value: number };
+export type ChartDef = { title: string; points: ChartPoint[]; kind: string };
+
+export type AnalyzeResponse = {
+  status: string;
+  source: { file_name: string; file_path: string };
+  dataset: DatasetMeta;
+  cleaned: { file_path: string; rows: number; columns: number; preview_rows: Record<string, unknown>[] };
+  kpis: KPI[];
+  cleaning: {
+    rows_before: number;
+    rows_after: number;
+    rows_preserved_pct: number;
+    completeness_before_pct: number;
+    completeness_after_pct: number;
+    flag_counts: Record<string, number>;
+    top_changed_columns: { column: string; changes: number }[];
+    audit_entry_count: number;
+    audit_preview?: Record<string, unknown>[];
+    audit_entries?: { column?: string; issue?: string; action?: string; rows_affected?: number; before?: string; after?: string; source?: string }[];
+    summary?: string[];
+  };
+  anomalies: { count?: number; flagged_rows?: Record<string, unknown>[] } | Record<string, unknown>[];
+  charts: Record<string, ChartDef>;
+  report: { markdown: string | null; report_path: string | null; excel_path: string | null };
+  artifacts: Record<string, string>;
+  trace: { step: number; label: string; status: string; detail?: string }[];
+  executed_script?: string | null;
+  script_language?: string;
+  selected_issue_ids?: string[];
+  skipped_cleaning?: boolean;
+};
+
+export type ChatMessage = { id: string; role: "user" | "assistant"; content: string; meta?: string };
+
+
+export type InspectIssue = { id: string; title: string; description: string; affected_rows: number; recommended_action: string; default_enabled: boolean };
+export type InspectResponse = { status: string; source: { file_name: string; file_path: string }; dataset: DatasetMeta; issues: InspectIssue[]; proposed_script: string };
+export type ChatApiResponse = { status: string; answer: string; payload: unknown; trace: unknown[]; executed_script?: string | null };

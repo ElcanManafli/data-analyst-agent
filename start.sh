@@ -1,93 +1,145 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -e
 
 cd "$(dirname "$0")"
 
 echo "========================================"
-echo " Avtonom BI Agent - Baslatici"
+echo " Avtonom BI Agent"
 echo "========================================"
 echo
 
-# --- Step 1: Check Python ---
-if ! command -v python3 &>/dev/null && ! command -v python &>/dev/null; then
-    echo "[HATA] Python tapilmadi. Python'u yukleyin."
-    read -p "Devam etmek icin bir basin..."
+port_in_use() {
+    local port="$1"
+    if command -v ss >/dev/null 2>&1; then
+        ss -ltn 2>/dev/null | grep -Eq "[:.]${port}[[:space:]]"
+    elif command -v netstat >/dev/null 2>&1; then
+        netstat -an 2>/dev/null | grep -E "[:.]${port}[[:space:]]" | grep -q LISTEN
+    else
+        return 1
+    fi
+}
+
+for port in 8000 3000; do
+    if port_in_use "$port"; then
+        echo "[XETA] $port portu istifade olunur. Movcud servisi dayandirin ve yeniden yoxlayin."
+        exit 1
+    fi
+done
+
+if ! command -v python3 >/dev/null 2>&1 && ! command -v python >/dev/null 2>&1; then
+    echo "[XETA] Python tapilmadi. Python 3.10+ qurasdirin."
     exit 1
 fi
 
 PYTHON_CMD="python3"
-if ! command -v python3 &>/dev/null; then
+if ! command -v python3 >/dev/null 2>&1; then
     PYTHON_CMD="python"
 fi
 
-# --- Step 2: Virtual Environment ---
-VENV_DIR=""
-if [ -f ".venv/pyvenv.cfg" ]; then
+if [ -x ".venv/bin/python" ]; then
     VENV_DIR=".venv"
-elif [ -f "venv/pyvenv.cfg" ]; then
+elif [ -x "venv/bin/python" ]; then
     VENV_DIR="venv"
-fi
-
-if [ -z "$VENV_DIR" ]; then
-    echo "[BILGI] Sanal ortam tapilmadi. .venv yaradilir..."
-    $PYTHON_CMD -m venv .venv
+else
+    echo "[BILGI] Python virtual muhiti yaradilir..."
+    "$PYTHON_CMD" -m venv .venv
     VENV_DIR=".venv"
-    echo "[BILGI] Bagimliliklar yuklenir (pip install -r requirements.txt)..."
-    .venv/bin/pip install -r requirements.txt
-else
-    echo "[BILGI] Sanal ortam tapildi: $VENV_DIR"
 fi
 
-# --- Activate virtual environment ---
-# shellcheck source=/dev/null
-source "$VENV_DIR/bin/activate"
+VENV_PY="$VENV_DIR/bin/python"
+if ! "$VENV_PY" -c "import sys; sys.exit(sys.version_info < (3, 10))" >/dev/null 2>&1; then
+    echo "[XETA] Python 3.10+ teleb olunur."
+    exit 1
+fi
 
-# --- Step 3: Environment File (.env) ---
-if [ ! -f ".env" ]; then
-    if [ -f ".env.example" ]; then
-        echo "[BILGI] .env fayli tapilmadi, .env.example'dan kopyalama aparilir..."
-        cp .env.example .env
-        echo "[XATIRLA] Cloud modeler (Gemini/OpenRouter) usunsa .env faylina API acarlari elave edin."
+if ! "$VENV_PY" -c "import backend.main" >/dev/null 2>&1; then
+    echo "[BILGI] Python asılılıqları quraşdırılır..."
+    "$VENV_PY" -m pip install --default-timeout=100 --retries=10 -r requirements.txt
+fi
+
+if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+    echo "[XETA] Node.js ve npm tapilmadi. Node.js qurasdirin: https://nodejs.org/"
+    exit 1
+fi
+if ! node -e "const [major, minor] = process.versions.node.split('.').map(Number); process.exit(major < 20 || (major === 20 && minor < 9) ? 1 : 0)" >/dev/null 2>&1; then
+    echo "[XETA] Node.js 20.9+ teleb olunur."
+    exit 1
+fi
+
+if [ ! -f ".env" ] && [ -f ".env.example" ]; then
+    cp .env.example .env
+    echo "[BILGI] .env yaradildi; ehtiyac varsa API acarlarini elave edin."
+fi
+
+if [ ! -f "frontend/node_modules/next/package.json" ]; then
+    echo "[BILGI] Frontend asılılıqları quraşdırılır..."
+    (cd frontend && npm ci)
+fi
+
+if command -v ollama >/dev/null 2>&1; then
+    OLLAMA_LISTENING=false
+    if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -q ':11434'; then
+        OLLAMA_LISTENING=true
+    elif command -v netstat >/dev/null 2>&1 && netstat -ltn 2>/dev/null | grep -q ':11434'; then
+        OLLAMA_LISTENING=true
+    fi
+    if [ "$OLLAMA_LISTENING" = false ]; then
+        echo "[BILGI] Ollama ise salinir..."
+        nohup ollama serve >/dev/null 2>&1 &
     fi
 fi
 
-# --- Read TELEGRAM_BOT_TOKEN from .env (if file exists) ---
-TELEGRAM_BOT_TOKEN=""
 if [ -f ".env" ]; then
-    # shellcheck disable=SC2046
-    export $(grep -v '^#' .env | grep -v '^$' | xargs) 2>/dev/null || true
-    TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
+    TELEGRAM_BOT_TOKEN="$(sed -n 's/^TELEGRAM_BOT_TOKEN=//p' .env | tail -n 1)"
+    if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -f "telegram_bot.py" ]; then
+        echo "[BILGI] Telegram botu ise salinir..."
+        nohup "$VENV_PY" telegram_bot.py >/dev/null 2>&1 &
+    fi
 fi
 
-# --- Step 4: Optional Local Ollama Check (Non-Blocking) ---
-if command -v ollama &>/dev/null; then
-    echo "[BILGI] Ollama tapildi."
-    if ! ss -tlnp 2>/dev/null | grep -q ":11434" && ! netstat -tlnp 2>/dev/null | grep -q ":11434"; then
-        echo "[BILGI] Ollama serve baslatilir..."
-        ollama serve &
-        sleep 2
+"$VENV_PY" -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 &
+BACKEND_PID=$!
+BROWSER_PID=""
+
+cleanup() {
+    if [ -n "$BROWSER_PID" ]; then
+        kill "$BROWSER_PID" 2>/dev/null || true
+        wait "$BROWSER_PID" 2>/dev/null || true
+    fi
+    kill "$BACKEND_PID" 2>/dev/null || true
+    wait "$BACKEND_PID" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+echo
+echo "[BILGI] Backend: http://127.0.0.1:8000"
+echo "[BILGI] Frontend: http://localhost:3000"
+
+open_browser_when_ready() {
+    if command -v curl >/dev/null 2>&1; then
+        for ((attempt = 0; attempt < 60; attempt++)); do
+            if curl --silent --fail http://localhost:3000 >/dev/null; then
+                if command -v xdg-open >/dev/null 2>&1; then
+                    xdg-open http://localhost:3000 >/dev/null 2>&1 &
+                elif command -v open >/dev/null 2>&1; then
+                    open http://localhost:3000 >/dev/null 2>&1 &
+                fi
+                break
+            fi
+            sleep 1
+        done
     else
-        echo "[BILGI] Ollama zaten calisir (port 11434)."
+        sleep 5
+        if command -v xdg-open >/dev/null 2>&1; then
+            xdg-open http://localhost:3000 >/dev/null 2>&1 &
+        elif command -v open >/dev/null 2>&1; then
+            open http://localhost:3000 >/dev/null 2>&1 &
+        fi
     fi
-else
-    echo "[BILGI] Ollama tapilmedi. Bulut provayderler (Gemini/OpenRouter) hazirdir."
-fi
+}
 
-# --- Step 5: Optional Telegram Bot (only if script exists and token is set) ---
-if [ -f "telegram_bot.py" ] && [ -n "$TELEGRAM_BOT_TOKEN" ]; then
-    echo "[BILGI] Telegram botu baslatilir (arka plana)..."
-    python telegram_bot.py &
-else
-    if [ ! -f "telegram_bot.py" ]; then
-        echo "[BILGI] telegram_bot.py tapilmadi. Telegram botu atlanir."
-    elif [ -z "$TELEGRAM_BOT_TOKEN" ]; then
-        echo "[BILGI] TELEGRAM_BOT_TOKEN bos veya yanlisch. Telegram botu atlanir."
-    fi
-fi
-
-# --- Step 6: Launch Streamlit App ---
-echo
-echo "[BILGI] Avtonom BI Agent baslatiliyor: http://127.0.0.1:8501"
-echo
-
-streamlit run app.py --server.address 127.0.0.1 --server.port 8501
+open_browser_when_ready &
+BROWSER_PID=$!
+(cd frontend && npm run dev -- --port 3000)
