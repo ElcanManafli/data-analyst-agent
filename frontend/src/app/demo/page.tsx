@@ -18,10 +18,8 @@ import {
 } from "recharts";
 import {
   AlertCircle,
-  ArrowUpRight,
   Check,
   ChevronDown,
-  ChevronRight,
   Copy,
   Database,
   Download,
@@ -29,7 +27,6 @@ import {
   Loader2,
   Moon,
   Paperclip,
-  RefreshCw,
   Search,
   ShieldAlert,
   Sun,
@@ -43,7 +40,6 @@ import {
   FileSpreadsheet,
   ShieldCheck,
   Code2,
-  Command,
   Plus,
   Settings,
   ChevronLeft,
@@ -70,9 +66,9 @@ const VIEWS: { id: View; label: string; icon: React.ComponentType<{ size?: numbe
 ];
 
 const PROMPTS = [
-  "Which columns need attention?",
-  "Summarize the revenue trend",
-  "Explain the proposed cleaning changes",
+  "✨ Clean messy dates & currencies",
+  "📊 Calculate monthly KPIs",
+  "⚠️ Find revenue anomalies",
 ];
 
 function fmtNum(v: unknown): string {
@@ -200,8 +196,8 @@ function NumberTicker({ value, suffix = "" }: { value: number; suffix?: string }
   const spring = useSpring(0, { mass: 0.8, stiffness: 75, damping: 20 });
   const display = useTransform(spring, (v) => {
     if (!Number.isFinite(value)) return "—";
-    const n = Math.abs(value) >= 100 ? Math.round(v) : Math.round(v * 10) / 10;
-    return n.toLocaleString(undefined, { maximumFractionDigits: Math.abs(value) >= 100 ? 0 : 1 }) + suffix;
+    const n = suffix === "%" ? Math.round(v * 10) / 10 : Math.round(v);
+    return n.toLocaleString(undefined, { maximumFractionDigits: suffix === "%" ? 1 : 0 }) + suffix;
   });
   const [out, setOut] = useState("0" + suffix);
   useEffect(() => { if (inView) spring.set(value); }, [inView, spring, value]);
@@ -226,7 +222,7 @@ export default function Home() {
   const { theme, setTheme } = useTheme();
   const [mounted, setMounted] = useState(false);
   const [samples, setSamples] = useState<DatasetItem[]>([]);
-  const [selected, setSelected] = useState<DatasetItem | null>(null);
+  const [selected, setSelected] = useState<DatasetItem | null>(DEMO_DATASET);
   const [analysis, setAnalysis] = useState<AnalyzeResponse | null>(null);
   const [loadingSamples, setLoadingSamples] = useState(true);
   const [analyzing, setAnalyzing] = useState(false);
@@ -242,7 +238,7 @@ export default function Home() {
   const [copiedScriptKey, setCopiedScriptKey] = useState<string | null>(null);
   const [expandedScriptId, setExpandedScriptId] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
-  const [view, setView] = useState<View>("overview");
+  const [view, setView] = useState<View>("grid");
   const [datasetQuery, setDatasetQuery] = useState("");
   const [gridQuery, setGridQuery] = useState("");
   const [sortKey, setSortKey] = useState<string | null>(null);
@@ -251,8 +247,8 @@ export default function Home() {
   const [showAudit, setShowAudit] = useState(false);
   const [showLanding, setShowLanding] = useState(true);
   const [auditFilter, setAuditFilter] = useState("");
-  const [isDemoMode, setIsDemoMode] = useState(false);
-  const [rightPanel, setRightPanel] = useState<"inspector" | "analyst">("inspector");
+  const [isDemoMode, setIsDemoMode] = useState(true);
+  const [rightPanel, setRightPanel] = useState<"inspector" | "analyst">("analyst");
   const [inspectorTab, setInspectorTab] = useState<"schema" | "insights" | "export">("schema");
   const [navCollapsed, setNavCollapsed] = useState(false);
   const [introVisible, setIntroVisible] = useState(true);
@@ -318,6 +314,11 @@ export default function Home() {
       setSamples([DEMO_DATASET, ...apiSamples]);
       setError(null);
       if (!backendConnected) loadDemoDataset();
+      else {
+        setSelected(DEMO_DATASET);
+        setIsDemoMode(true);
+        void runInspect(DEMO_DATASET);
+      }
     } catch {
       setBackendOk(false);
       setSamples([DEMO_DATASET]);
@@ -433,13 +434,13 @@ export default function Home() {
     setAnalysis(null);
     setInspectPlan(null);
     setSelectedIssueIds([]);
-    setView("overview");
+    setView("grid");
     setShowLanding(false);
     setPage(1);
     setGridQuery("");
     setSortKey(null);
     setError(null);
-    setRightPanel("inspector");
+    setRightPanel("analyst");
     setMessages([{ id: "m0", role: "assistant", content: "Demo Mode is running on synthetic retail-order rows in this browser. No Python runtime, cloud model, or live customer data is involved." }]);
     void runInspect(DEMO_DATASET);
   }
@@ -604,7 +605,6 @@ export default function Home() {
 
   const cleaning = analysis?.cleaning;
   const artifactBase = (name: "cleaned" | "report" | "audit" | "excel") => api.artifactUrl(name);
-  const activeFileLabel = selected?.file_name || "No dataset loaded";
   const auditEntries = useMemo(() => (((analysis?.cleaning as Record<string, unknown> | undefined)?.audit_entries) || ((analysis?.cleaning as Record<string, unknown> | undefined)?.audit_preview) || []) as Record<string, unknown>[], [analysis]);
   const filteredAudit = useMemo(() => {
     const q = auditFilter.trim().toLowerCase();
@@ -860,9 +860,9 @@ export default function Home() {
   const overlayOpen = introVisible || commandOpen || exportPreviewOpen;
 
   return (
-    <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
-      <div className="flex min-h-screen" inert={overlayOpen || undefined} aria-hidden={overlayOpen ? true : undefined}>
-        <aside aria-label="Workspace navigation" className={cn("hidden lg:flex shrink-0 flex-col border-r border-[var(--border)] bg-[var(--bg-subtle)] transition-[width] duration-200", navCollapsed ? "w-[72px]" : "w-[256px]")}>
+    <div className="min-h-screen bg-[var(--bg)] text-[var(--text)] md:h-screen md:overflow-hidden">
+      <div className="flex min-h-screen md:h-full md:min-h-0 md:overflow-hidden" inert={overlayOpen || undefined} aria-hidden={overlayOpen ? true : undefined}>
+        <aside aria-label="Workspace navigation" className={cn("hidden", navCollapsed ? "w-[72px]" : "w-[256px]")}>
           <div className="h-14 px-3 flex items-center gap-2 border-b border-[var(--border)]">
             <Link href="/" className="min-w-0 flex-1 flex items-center gap-3 text-left" aria-label="Return to RowVault home">
               <RowVaultMark className="shrink-0" size={30} />
@@ -945,52 +945,30 @@ export default function Home() {
         </aside>
 
         <div className="flex-1 min-w-0 flex flex-col">
-          <header className="sticky top-0 z-20 flex h-auto min-h-14 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-[var(--border)] bg-[var(--bg)]/95 px-2 py-2 sm:h-14 sm:flex-nowrap sm:px-5">
-            <div className="flex items-center gap-2 min-w-0 text-[13px]">
-              <div className="lg:hidden size-6 rounded border border-[var(--border-strong)] bg-[var(--surface)] flex items-center justify-center mr-1">
-                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 3.5h5v9H2zM9 3.5h5v4H9zM9 9.5h5v3H9z" stroke="currentColor" strokeWidth="1.2" /></svg>
-              </div>
-              <span className="text-[var(--muted)] hidden sm:inline">Workspace</span>
-              <ChevronRight size={14} className="text-[var(--muted-2)] hidden sm:inline" />
-              <span className="font-medium truncate">{selected ? activeFileLabel : "Overview"}</span>
-              {isDemoMode && <span role="status" className="inline-flex max-w-[106px] shrink-0 truncate rounded-full border border-[var(--positive)]/20 bg-[var(--positive-soft)] px-2 py-1 text-[9px] font-medium text-[var(--positive)] sm:max-w-none sm:text-[10px]"><span className="sm:hidden">Demo · Sample</span><span className="hidden sm:inline">Demo Mode · Sample BI Engine</span></span>}
-              {analysis && <span className="hidden md:inline-flex items-center gap-1.5 ml-2 text-[11px] font-mono-num text-[var(--muted)]"><ToneDot tone="good" />cleaned</span>}
-              {analyzing && <span className="inline-flex items-center gap-1.5 ml-2 text-[11px] text-[var(--muted)]"><Loader2 size={12} className="animate-spin" />Running</span>}
+          <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--bg)]/95 px-3 sm:px-5">
+            <div className="flex min-w-0 items-center gap-3">
+              <Link href="/" aria-label="RowVault home" className="inline-flex shrink-0 items-center gap-2 font-semibold tracking-[-0.02em]">
+                <RowVaultMark size={26} /> <span className="hidden sm:inline">RowVault</span>
+              </Link>
+              <span className="hidden h-5 w-px bg-[var(--border)] sm:block" />
+              <span className="max-w-[180px] truncate rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] text-[var(--muted)]">{selected?.id === DEMO_DATASET.id ? "retail-orders.csv" : selected?.file_name || "retail-orders.csv"}</span>
+              {backendOk === false && <span role="status" className="hidden rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[10px] text-[var(--muted)] sm:inline-flex">Interactive Demo</span>}
             </div>
-            <div className="flex w-full flex-wrap items-center justify-end gap-1.5 sm:w-auto sm:gap-2">
-              <Link href="/" className="inline-flex h-8 items-center rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11px] text-[var(--muted)] hover:text-[var(--text)]">Home</Link>
-              <Link href="/#download" className="inline-flex h-8 items-center rounded-md bg-[var(--accent)] px-2.5 text-[11px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-strong)]">Download App</Link>
-              <select value={providerMode} onChange={(event) => setProviderMode(event.target.value)} aria-label="Analysis engine" className="h-8 max-w-[138px] rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11px] lg:hidden">
-                <option value="Local Ollama (Offline - Default)">Ollama · local</option>
-                <option value="Built-in Gemini API (.env)">Gemini · cloud</option>
-                <option value="Custom User API Key (BYOK)">OpenRouter · BYOK</option>
+            <div className="flex shrink-0 items-center gap-2">
+              <select value={providerMode} onChange={(event) => setProviderMode(event.target.value)} aria-label="Analysis engine" className="h-8 max-w-[138px] rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11px]">
+                <option value="Local Ollama (Offline - Default)">Ollama · Local</option>
+                <option value="Built-in Gemini API (.env)">Gemini</option>
               </select>
-              {providerMode === "Custom User API Key (BYOK)" && <input type="password" autoComplete="off" aria-label="OpenRouter API key" value={providerApiKey} onChange={(event) => setProviderApiKey(event.target.value)} placeholder="API key" className="h-8 w-24 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[10px] sm:hidden" />}
-              <button onClick={() => setCommandOpen(true)} title="Search workspace · Ctrl/⌘ K" aria-label="Open command palette" className="h-8 px-2.5 hidden sm:inline-flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12px] text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)]">
-                <Command size={13} /><span className="hidden xl:inline">Search</span><kbd className="rounded border border-[var(--border)] px-1 py-0.5 font-mono text-[9px]">⌘K</kbd>
-              </button>
-              <button onClick={() => setTheme(mounted && theme === "dark" ? "light" : "dark")} className="size-8 inline-flex items-center justify-center rounded-md border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--text)] transition-colors" aria-label="Toggle theme" title="Toggle theme">
+              <button onClick={() => setTheme(mounted && theme === "dark" ? "light" : "dark")} className="size-8 inline-flex items-center justify-center rounded-md border border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]" aria-label="Toggle theme" title="Toggle theme">
                 {mounted && theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
               </button>
-              <button onClick={() => fileRef.current?.click()} className="h-8 px-3 inline-flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-2)] text-[13px] transition-colors">
-                {uploading ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}<span className="hidden sm:inline">Upload</span>
-              </button>
-              <input ref={fileRef} type="file" accept=".csv,.xlsx,.xls" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) void handleUpload(file); }} />
-              <button onClick={() => inspectPlan ? (setShowPlanScript(true), setPlanScriptViewed(true), document.getElementById("script-review")?.scrollIntoView({ behavior: "smooth", block: "center" })) : void runInspect()} disabled={!selected || analyzing || inspectLoading} className="h-8 shrink-0 whitespace-nowrap px-2 sm:px-3 inline-flex items-center gap-2 rounded-md bg-[var(--accent)] text-[var(--accent-contrast)] text-[12px] font-semibold hover:bg-[var(--accent-strong)] disabled:bg-[var(--surface-3)] disabled:text-[var(--muted-2)] disabled:cursor-not-allowed transition-colors">
-                {inspectLoading ? <Loader2 size={14} className="animate-spin" /> : <ArrowUpRight size={14} />}<span className="hidden sm:inline">{inspectLoading ? "Scanning" : inspectPlan ? "Review script" : "Inspect dataset"}</span><span className="sr-only sm:hidden">{inspectLoading ? "Scanning" : inspectPlan ? "Review script" : "Inspect dataset"}</span>
-              </button>
+              <Link href="/#download" className="inline-flex h-8 items-center rounded-md bg-[var(--accent)] px-3 text-[11px] font-medium text-[var(--accent-contrast)] hover:bg-[var(--accent-strong)]">Download App</Link>
             </div>
+            <input ref={fileRef} type="file" accept=".csv,.xlsx,.xls" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) void handleUpload(file); }} />
           </header>
 
-          {backendOk === false && (
-            <div className="mx-4 sm:mx-5 mt-4 rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-[12px] text-[var(--muted)] flex flex-col items-start justify-between gap-3 sm:flex-row sm:items-center">
-              <div className="flex min-w-0 items-start gap-2"><AlertCircle size={14} className="mt-0.5 shrink-0 text-[var(--accent)]" /><span className="min-w-0 break-words"><strong className="font-medium text-[var(--text)]">Local API offline.</strong> The synthetic demo still works in this browser; live analysis and direct Obsidian writing need the local API at <span className="break-all font-mono-num">{api.base}</span>.</span></div>
-              <button onClick={() => void loadSamples()} className="h-7 px-2.5 shrink-0 inline-flex items-center gap-1.5 rounded border border-[var(--border)] hover:bg-[var(--surface-2)] text-[11px] font-medium"><RefreshCw size={12} />Retry</button>
-            </div>
-          )}
-
-          <div className="flex-1 min-w-0 flex flex-col xl:flex-row items-stretch xl:items-start">
-            <main className="flex-1 min-w-0 p-4 sm:p-5 space-y-4">
+          <div className="flex-1 min-w-0 flex flex-col md:flex-row md:items-stretch md:h-[calc(100vh-3.5rem)] md:min-h-0 md:overflow-hidden">
+            <main className="order-2 min-w-0 p-4 sm:p-5 space-y-4 md:order-2 md:flex-[0_0_60%] md:min-h-0 md:overflow-y-auto scroll-thin">
               {error && (
                 <div className="rounded-md border border-[rgba(220,38,38,0.25)] bg-[var(--negative-soft)] px-3 py-2.5 text-[12px] text-[var(--negative)] flex items-start gap-2">
                   <AlertCircle size={14} className="mt-0.5 shrink-0" /><span>{error}</span>
@@ -1014,16 +992,16 @@ export default function Home() {
                 </div>
               </div>
 
-              <ol aria-label="Analysis workflow" className="grid min-w-0 grid-cols-2 gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 sm:grid-cols-5">
-                {["Choose data", "Scan schema", "Review plan", "Approve changes", "Export report"].map((step, index) => {
-                  const activeStep = analysis ? 4 : analyzing ? 3 : inspectPlan ? 2 : selected ? 1 : 0;
-                  const complete = index < activeStep;
-                  const active = index === activeStep;
-                  return <li key={step} aria-current={active ? "step" : undefined} className={cn("flex min-w-0 items-center gap-2 rounded-md px-2 py-2 text-[11px]", active ? "bg-[var(--accent-soft)] text-[var(--text)]" : "text-[var(--muted)]")}>
-                    <span className={cn("flex size-5 shrink-0 items-center justify-center rounded-full border font-mono text-[9px]", complete ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-contrast)]" : active ? "border-[var(--accent)] text-[var(--accent)]" : "border-[var(--border-strong)] text-[var(--muted-2)]")}>{complete ? <Check size={11} /> : String(index + 1).padStart(2, "0")}</span><span className="min-w-0 break-words leading-4">{step}</span>
-                  </li>;
-                })}
-              </ol>
+              {selected && <div role="tablist" aria-label="Live data canvas" className="flex items-center gap-1 border-b border-[var(--border)]">
+                {[
+                  { label: "Data Table", view: "grid" as const },
+                  { label: "Charts & KPIs", view: "overview" as const },
+                  { label: "Executive Report", view: "cleaning" as const },
+                ].map((tab) => <button key={tab.label} role="tab" aria-selected={view === tab.view} onClick={() => { setView(tab.view); setShowLanding(false); }} className={cn("relative px-3 py-2.5 text-[11px] font-medium transition-colors", view === tab.view ? "text-[var(--text)]" : "text-[var(--muted)] hover:text-[var(--text)]")}>
+                  {tab.label}
+                  {view === tab.view && <motion.span layoutId="rowvault-canvas-tab" transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }} className="absolute inset-x-2 bottom-0 h-0.5 rounded-full bg-[var(--accent)]" />}
+                </button>)}
+              </div>}
 
               {inspectPlan && (
                 <section className="border border-[var(--border-strong)] rounded-lg bg-[var(--surface)] overflow-hidden">
@@ -1034,7 +1012,6 @@ export default function Home() {
                         <p className="text-[13px] font-medium text-[var(--text)]">Pre-flight cleaning plan</p>
                         <span className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--muted)] font-mono">{inspectPlan.issues.length} checks</span>
                       </div>
-                      <p className="text-[12px] text-[var(--muted)] mt-1">Review the proposed Python/Pandas plan and selected checks before approving. RowVault applies only the selected, validated transformations; chat never executes generated code.</p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       <button onClick={() => setEditingPlan((value) => !value)} disabled={analyzing} className="h-9 rounded-md border border-[var(--border)] px-3 text-[11px] font-medium text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)] disabled:opacity-50">{editingPlan ? "Done editing" : "Edit checks"}</button>
@@ -1046,7 +1023,8 @@ export default function Home() {
                     </div>
                   </div>
                   <div className="divide-y divide-[var(--border)]">
-                    {inspectPlan.issues.map((issue) => {
+                    {!editingPlan && <p className="px-4 py-3 text-[12px] text-[var(--muted)]">{selectedIssueIds.length} cleaning checks selected · changes wait for approval.</p>}
+                    {editingPlan && inspectPlan.issues.map((issue) => {
                       const checked = selectedIssueIds.includes(issue.id);
                       const disabled = issue.id === "no_major_issues";
                       return (
@@ -1075,7 +1053,6 @@ export default function Home() {
                       <Code2 size={14} />{showPlanScript ? "Hide proposed Python" : "Review proposed Python"}
                       <ChevronDown size={14} className={cn("transition-transform", showPlanScript && "rotate-180")} />
                     </button>
-                    <p className="mt-1 text-[10px] leading-4 text-[var(--muted)]">Open the code preview before approval. Editing checks only changes which approved operations run; RowVault never executes chat-generated code.</p>
                     {showPlanScript && (
                       <div id="proposed-python-code" className="mt-3 overflow-hidden rounded-md border border-[var(--border)] bg-[var(--bg-subtle)]">
                         <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] px-3 py-2">
@@ -1088,13 +1065,12 @@ export default function Home() {
                         <div className="max-h-[420px] overflow-auto"><PythonCodePreview code={inspectPlan.proposed_script || ""} /></div>
                       </div>
                     )}
-                    {isDemoMode && <p className="mt-2 text-[10px] leading-4 text-[var(--muted-2)]">The demo shows the same Pandas proposal, then previews the selected changes in-browser. No Python process starts while the API is offline.</p>}
                   </div>
                 </section>
               )}
 
-              {(selected || analysis) && <section aria-label="Dataset indicators" className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--border)] xl:grid-cols-4">
-                {kpis.map((k) => <div key={k.label} className="bg-[var(--surface)] p-4">
+              {analysis && <section aria-label="Dataset indicators" className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--border)] xl:grid-cols-4">
+                {kpis.filter((k) => analysis || k.label === "Rows" || k.label === "Columns").map((k) => <div key={k.label} className="bg-[var(--surface)] p-4">
                   <div className="flex items-center justify-between gap-3"><p className="label-xs">{k.label}</p><ToneDot tone={k.tone} /></div>
                   <p className="mt-3 font-mono-num text-[26px] font-semibold leading-none tracking-[-0.02em]"><KpiValue value={Number(k.value)} display={k.display} /></p>
                   <p className="mt-2 text-[12px] leading-5 text-[var(--muted)]">{k.note}</p>
@@ -1251,7 +1227,7 @@ export default function Home() {
                 </section>
               )}
 
-              {(view === "overview" || view === "grid") && (selected || analysis) && (
+              {view === "overview" && (selected || analysis) && (
                 <section className="grid grid-cols-1 xl:grid-cols-2 gap-4">
                   <div className="panel rounded-lg p-4 min-w-0">
                     <div className="flex items-start justify-between gap-3 mb-4">
@@ -1491,7 +1467,7 @@ export default function Home() {
                 </section>
               )}
 
-              {(view === "overview" || view === "grid") && (selected || analysis) && (
+              {view === "grid" && (selected || analysis) && (
                 <section className="panel rounded-lg overflow-hidden min-w-0">
                   <div className="px-4 py-3 border-b border-[var(--border)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
@@ -1568,7 +1544,7 @@ export default function Home() {
               )}
             </main>
 
-            <aside className="w-full xl:w-[400px] shrink-0 border-t xl:border-t-0 xl:border-l border-[var(--border)] bg-[var(--bg-subtle)] xl:sticky xl:top-14 xl:h-[calc(100vh-3.5rem)] flex flex-col min-h-[420px] xl:min-h-0">
+            <aside className="order-1 w-full shrink-0 border-t md:order-1 md:w-[40%] md:border-t-0 md:border-r border-[var(--border)] bg-[var(--surface)] flex flex-col min-h-[420px] md:h-full md:min-h-0">
               <div className="min-h-12 px-3 py-2 border-b border-[var(--border)] flex items-center justify-between gap-3 shrink-0">
                 <div role="tablist" aria-label="Workspace panels" className="flex items-center gap-1">
                   <button role="tab" aria-selected={rightPanel === "inspector"} onClick={() => setRightPanel("inspector")} className={cn("h-8 rounded-md px-2.5 text-[11px] font-medium transition-colors", rightPanel === "inspector" ? "bg-[var(--surface-2)] text-[var(--text)]" : "text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--text)]")}>Inspector</button>
@@ -1585,15 +1561,6 @@ export default function Home() {
               {rightPanel === "inspector" ? <WorkspaceInspector tab={inspectorTab} onTabChange={setInspectorTab} dataset={selected} rows={rows} columns={columns} analysis={analysis} kpis={kpis} chartPoints={charts[0]?.points || []} isDemoMode={isDemoMode} backendOk={backendOk} reportMarkdown={reportMarkdown} onLoadDemo={loadDemoDataset} onStartAnalysis={() => { if (inspectPlan) { setShowPlanScript(true); setPlanScriptViewed(true); document.getElementById("script-review")?.scrollIntoView({ behavior: "smooth", block: "center" }); } else { void runInspect(); } }} onPreviewReport={() => setExportPreviewOpen(true)} onExportReport={() => void saveBriefToObsidian()} onDownloadCsv={downloadCsv} onDownloadPng={downloadChartPng} /> : (
               <>
               <div className="flex-1 min-h-0 overflow-y-auto scroll-thin p-4 flex flex-col gap-4">
-                <div className="flex flex-wrap gap-1.5">
-                  {PROMPTS.map((pmt) => (
-                    <button key={pmt} onClick={() => void sendChat(pmt)} disabled={!selected || chatBusy || voiceBusy}
-                      className="text-[12px] px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--text)] hover:border-[var(--border-strong)] transition-colors text-left leading-4">
-                      {pmt}
-                    </button>
-                  ))}
-                </div>
-
                 <div className="space-y-3">
                   {messages.map((m) => (
                     <div key={m.id} className={cn("text-[13px] leading-6", m.role === "user" ? "ml-6" : "")}>
@@ -1661,6 +1628,9 @@ export default function Home() {
               </div>
 
               <div className="p-3 border-t border-[var(--border)] bg-[var(--bg-subtle)] shrink-0">
+                <div className="mb-3 flex flex-wrap gap-1.5">
+                  {PROMPTS.map((pmt) => <button key={pmt} onClick={() => void sendChat(pmt)} disabled={!selected || chatBusy || voiceBusy} className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-left text-[11px] leading-4 text-[var(--muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text)] disabled:opacity-50">{pmt}</button>)}
+                </div>
                 {micError && <div className="mb-2 rounded-md border border-[rgba(220,38,38,0.25)] bg-[var(--negative-soft)] px-2.5 py-2 text-[11px] text-[var(--negative)]">{micError}</div>}
                 {recording && (
                   <div className="mb-2 flex items-center justify-between gap-2 rounded-md border border-[rgba(220,38,38,0.25)] bg-[rgba(220,38,38,0.06)] px-2.5 py-2">

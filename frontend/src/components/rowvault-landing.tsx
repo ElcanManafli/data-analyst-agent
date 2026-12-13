@@ -105,7 +105,7 @@ export function RowVaultLanding() {
     setIntroOpen(false);
   }, []);
 
-  return <div className={resolvedTheme === "light" ? "min-h-screen bg-background text-foreground" : "dark min-h-screen bg-background text-foreground"}>
+  return <div className="min-h-screen bg-background text-foreground">
     <header className="sticky top-0 z-30 border-b border-[var(--border)] bg-[color-mix(in_srgb,var(--bg)_82%,transparent)] backdrop-blur-xl">
       <nav aria-label="Main navigation" className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-5 px-5 sm:px-8">
         <Link href="/" className="flex items-center gap-2.5" aria-label="RowVault home"><span className="grid size-9 place-items-center rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--accent)]"><RowVaultMark size={21} /></span><span className="text-[15px] font-semibold tracking-tight">RowVault</span><span className="hidden rounded-full border border-[var(--border)] px-2 py-0.5 font-mono text-[9px] text-[var(--muted)] sm:inline">LOCAL-FIRST BI</span></Link>
