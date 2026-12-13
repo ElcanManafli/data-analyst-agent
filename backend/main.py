@@ -99,6 +99,7 @@ SAMPLE_DATASETS = [
 
 class AnalyzeRequest(BaseModel):
     file_path: str = Field(..., description="Absolute or project-relative dataset path")
+    approval_confirmed: bool = False
     instructions: str = Field(
         default=(
             "Audit this dataset, preserve all rows, standardize messy values, compute KPIs and anomalies, "
@@ -117,7 +118,7 @@ class ChatRequest(BaseModel):
     message: str
     file_path: str | None = None
     history: list[dict[str, Any]] = Field(default_factory=list)
-    provider_mode: str = PROVIDER_ENV_GEMINI
+    provider_mode: str = PROVIDER_LOCAL
     model_name: str | None = None
     api_key: str | None = None
     custom_provider: str | None = None
@@ -202,7 +203,7 @@ def _health_payload() -> dict[str, Any]:
             "byok": {"supported": True},
             "modes": PROVIDER_MODES,
         },
-        "defaults": {"provider_mode": PROVIDER_ENV_GEMINI if gemini_key else PROVIDER_LOCAL},
+        "defaults": {"provider_mode": PROVIDER_LOCAL},
     }
 
 
@@ -703,6 +704,8 @@ def _apply_selected_cleaning(before: pd.DataFrame, selected_issue_ids: list[str]
 
 @app.post("/api/analyze")
 def analyze(request: AnalyzeRequest) -> dict[str, Any]:
+    if not request.approval_confirmed:
+        raise HTTPException(status_code=403, detail="Review the proposed Python plan and confirm approval before transformations are applied.")
     source = _safe_path(request.file_path)
     before, _ = _read_dataframe(str(source))
     selected = request.selected_issue_ids or []
@@ -914,7 +917,7 @@ async def voice_command(
     file_path: str | None = Form(default=None),
     dataset_id: str | None = Form(default=None),
     history: str = Form(default="[]"),
-    provider_mode: str = Form(default=PROVIDER_ENV_GEMINI),
+    provider_mode: str = Form(default=PROVIDER_LOCAL),
     model_name: str | None = Form(default=None),
     api_key: str | None = Form(default=None),
     custom_provider: str | None = Form(default=None),

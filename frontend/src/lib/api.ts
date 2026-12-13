@@ -1,4 +1,4 @@
-import type { AnalyzeResponse, DatasetMeta, SampleDataset } from "./types";
+import type { AnalyzeRequest, AnalyzeResponse, DatasetMeta, SampleDataset } from "./types";
 
 const BASE = process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000";
 
@@ -31,14 +31,14 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ file_path }),
     }),
-  analyze: (payload: string | { file_path: string; selected_issue_ids?: string[]; skip_cleaning?: boolean }) =>
+  analyze: (payload: AnalyzeRequest) =>
     request<AnalyzeResponse>("/api/analyze", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(typeof payload === "string" ? { file_path: payload } : payload),
+      body: JSON.stringify(payload),
     }),
-  chat: (payload: { message: string; file_path?: string | null; history: { role: string; content: string }[] }) =>
-    request<{ status: string; answer: string; payload: unknown; trace: unknown[] }>("/api/chat", {
+  chat: (payload: { message: string; file_path?: string | null; history: { role: string; content: string }[]; provider_mode?: string }) =>
+    request<{ status: string; answer: string; payload: unknown; trace: unknown[]; executed_script?: string | null }>("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -49,7 +49,7 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
-  voiceCommand: async (payload: { audio: Blob; file_path?: string | null; dataset_id?: string | null; history: { role: string; content: string }[]; save_to_obsidian?: boolean }) => {
+  voiceCommand: async (payload: { audio: Blob; file_path?: string | null; dataset_id?: string | null; history: { role: string; content: string }[]; save_to_obsidian?: boolean; provider_mode?: string }) => {
     const form = new FormData();
     form.append("audio", payload.audio, "voice-command.webm");
     if (payload.file_path) form.append("file_path", payload.file_path);

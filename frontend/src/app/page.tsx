@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { motion, useInView, useSpring, useTransform } from "framer-motion";
 import { useTheme } from "next-themes";
 import {
@@ -38,17 +38,22 @@ import {
   Square,
   X,
   BookmarkPlus,
-  Play,
-  Pause,
   ArrowRight,
   FileSpreadsheet,
   ShieldCheck,
-  Workflow,
   Code2,
+  Command,
+  Plus,
+  Settings,
+  ChevronLeft,
 } from "lucide-react";
 import { api } from "@/lib/api";
 import type { AnalyzeResponse, ChatMessage, DatasetMeta, SampleDataset } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { CommandPalette, MarkdownReportDialog, PythonCodePreview, RowVaultIntro, RowVaultMark, type PaletteAction } from "@/components/rowvault-shell";
+import { WorkspaceInspector } from "@/components/workspace-inspector";
+import { buildDemoAnalysis, buildDemoInspect, DEMO_DATASET } from "@/lib/demo-data";
+import type { DemoDataset } from "@/lib/demo-data";
 
 type View = "overview" | "cleaning" | "anomalies" | "grid";
 type Row = Record<string, unknown>;
@@ -64,11 +69,9 @@ const VIEWS: { id: View; label: string; icon: React.ComponentType<{ size?: numbe
 ];
 
 const PROMPTS = [
-  "Flag top anomalies",
-  "Audit cleaning diff",
-  "Top revenue drivers",
-  "Which columns changed most?",
-  "Satış trendini qısaca izah et",
+  "Which columns need attention?",
+  "Summarize the revenue trend",
+  "Explain the proposed cleaning changes",
 ];
 
 function fmtNum(v: unknown): string {
@@ -157,8 +160,8 @@ function buildKpis(analysis: AnalyzeResponse | null, rows: Row[]): { label: stri
     return [
       { label: "Rows", value: rows.length ? rows.length.toLocaleString() : "—", display: rows.length ? rows.length.toLocaleString() : "—", note: "loaded", tone: "neutral" },
       { label: "Columns", value: cols.length ? String(cols.length) : "—", display: cols.length ? String(cols.length) : "—", note: "detected", tone: "neutral" },
-      { label: "Completeness", value: "—", display: "—", note: "run pipeline", tone: "neutral" },
-      { label: "Outliers", value: "—", display: "—", note: "run pipeline", tone: "neutral" },
+      { label: "Completeness", value: "—", display: "—", note: "approve analysis", tone: "neutral" },
+      { label: "Outliers", value: "—", display: "—", note: "approve analysis", tone: "neutral" },
     ];
   }
   const c = analysis.cleaning;
@@ -212,7 +215,7 @@ function KpiValue({ value, display }: { value: number; display: string }) {
 }
 
 
-type DatasetItem = SampleDataset & { file_name: string };
+type DatasetItem = SampleDataset & { file_name: string; demo_rows?: Row[] };
 
 function toDatasetItem(s: SampleDataset): DatasetItem {
   return { ...s, file_name: s.name || s.path.split(/[\\/]/).pop() || s.id };
@@ -233,6 +236,7 @@ export default function Home() {
   const [inspectLoading, setInspectLoading] = useState(false);
   const [selectedIssueIds, setSelectedIssueIds] = useState<string[]>([]);
   const [showPlanScript, setShowPlanScript] = useState(false);
+  const [planScriptViewed, setPlanScriptViewed] = useState(false);
   const [showExecScript, setShowExecScript] = useState(false);
   const [copiedScriptKey, setCopiedScriptKey] = useState<string | null>(null);
   const [expandedScriptId, setExpandedScriptId] = useState<string | null>(null);
@@ -246,13 +250,20 @@ export default function Home() {
   const [showAudit, setShowAudit] = useState(false);
   const [showLanding, setShowLanding] = useState(true);
   const [auditFilter, setAuditFilter] = useState("");
-  const [walkthroughPlaying, setWalkthroughPlaying] = useState(false);
-  const [demoVideoAvailable, setDemoVideoAvailable] = useState<boolean | null>(null);
-  const [demoVideoMode, setDemoVideoMode] = useState(false);
+  const [isDemoMode, setIsDemoMode] = useState(false);
+  const [rightPanel, setRightPanel] = useState<"inspector" | "analyst">("inspector");
+  const [inspectorTab, setInspectorTab] = useState<"schema" | "insights" | "export">("schema");
+  const [navCollapsed, setNavCollapsed] = useState(false);
+  const [introVisible, setIntroVisible] = useState(true);
+  const [commandOpen, setCommandOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [exportPreviewOpen, setExportPreviewOpen] = useState(false);
+  const [editingPlan, setEditingPlan] = useState(false);
   const [chatInput, setChatInput] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
+  const [providerMode, setProviderMode] = useState("Local Ollama (Offline - Default)");
   const [messages, setMessages] = useState<Msg[]>([
-    { id: "m0", role: "assistant", content: "Load a dataset, run the pipeline, then ask about trends, anomalies, or cleaning decisions. Answers use the FastAPI agent and the active cleaned output." },
+    { id: "m0", role: "assistant", content: "Welcome to RowVault. RowVault keeps analysis local with Ollama by default. Inspect the proposed Python/Pandas plan, choose the checks, and approve before any transformation is applied. Ask focused questions, then export a structured report to Obsidian." },
   ]);
   const [recording, setRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
@@ -267,8 +278,25 @@ export default function Home() {
   const [copied, setCopied] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
+  const dismissIntro = useCallback(() => setIntroVisible(false), []);
 
   useEffect(() => setMounted(true), []);
+  useEffect(() => {
+    const handleShortcut = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setCommandOpen(true);
+      }
+      if (event.key === "Escape") {
+        if (introVisible) dismissIntro();
+        setCommandOpen(false);
+        setExportPreviewOpen(false);
+        setSettingsOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleShortcut);
+    return () => window.removeEventListener("keydown", handleShortcut);
+  }, [dismissIntro, introVisible]);
   useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [messages, chatBusy, voiceBusy, voiceStatus]);
   useEffect(() => {
     return () => {
@@ -282,11 +310,13 @@ export default function Home() {
     try {
       const [h, s] = await Promise.all([api.health(), api.samples()]);
       setBackendOk(h.python_backend === "connected");
-      setSamples((s.items || []).map(toDatasetItem));
+      const apiSamples = (s.items || []).filter((item) => item.id !== DEMO_DATASET.id).map(toDatasetItem);
+      setSamples([DEMO_DATASET, ...apiSamples]);
       setError(null);
-    } catch (e) {
+    } catch {
       setBackendOk(false);
-      setError(e instanceof Error ? e.message : "Failed to load backend.");
+      setSamples([DEMO_DATASET]);
+      setError(null);
     } finally {
       setLoadingSamples(false);
     }
@@ -298,44 +328,116 @@ export default function Home() {
     if (!ds) return;
     setInspectLoading(true);
     setError(null);
+    setEditingPlan(false);
     try {
-      const plan = await api.inspect(ds.file_path);
+      const plan = ds.id === DEMO_DATASET.id
+        ? buildDemoInspect(ds as DemoDataset)
+        : await api.inspect(ds.file_path);
       setInspectPlan(plan);
       setSelectedIssueIds(plan.issues.filter((i) => i.default_enabled && i.id !== "no_major_issues").map((i) => i.id));
       setShowPlanScript(false);
-      setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: "assistant", content: `Pre-flight scan ready for ${ds.file_name}. Review the cleaning plan, then approve & run the script.` }]);
+      setPlanScriptViewed(false);
+      setMessages((prev) => [...prev, {
+        id: crypto.randomUUID(),
+        role: "assistant",
+        content: ds.id === DEMO_DATASET.id
+          ? "Demo review is ready. The sample is synthetic; inspect the proposed Pandas plan and approve selected checks to preview the in-browser transformation. Demo Mode does not execute Python."
+          : `Pre-flight scan ready for ${ds.file_name}. Review the proposed Python/Pandas plan and selected checks before RowVault applies any transformations. Chat-generated code is never executed.`,
+      }]);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Inspect failed.");
+      setError(e instanceof Error ? e.message : "The pre-flight scan could not be completed.");
     } finally {
       setInspectLoading(false);
     }
   }
 
-  async function runAnalysis(target?: DatasetItem, opts?: { skipCleaning?: boolean; selectedIds?: string[] }) {
+  async function runAnalysis(target?: DatasetItem, opts?: { approved?: boolean; selectedIds?: string[] }) {
     const ds = target || selected;
-    if (!ds) return;
+    if (!ds || analyzing || inspectLoading) return;
+    const planMatchesDataset = inspectPlan?.source.file_path === ds.file_path;
+    if (!planMatchesDataset) {
+      await runInspect(ds);
+      return;
+    }
+    if (!opts?.approved || !planScriptViewed || !inspectPlan.proposed_script.trim()) {
+      setError("Open and review the proposed Python plan, then explicitly approve the selected transformations.");
+      return;
+    }
+
     setAnalyzing(true);
     setError(null);
     try {
-      const res = await api.analyze({ file_path: ds.file_path, selected_issue_ids: opts?.selectedIds ?? selectedIssueIds, skip_cleaning: !!opts?.skipCleaning });
+      if (ds.id === DEMO_DATASET.id) {
+        const result = buildDemoAnalysis(ds as DemoDataset, opts.selectedIds ?? selectedIssueIds);
+        setAnalysis(result);
+        setInspectPlan(null);
+        setShowExecScript(false);
+        setSelected((previous) => ({ ...(previous || ds), rows: result.cleaning.rows_after, columns: result.cleaned.columns }));
+        setMessages((previous) => [...previous, {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          content: `Demo preview complete for ${ds.file_name}. ${result.cleaning.rows_before} synthetic rows became ${result.cleaning.rows_after} preview rows with ${result.cleaning.audit_entry_count} selected checks. This deterministic browser preview does not execute Python or send sample data to a model.`,
+        }]);
+        return;
+      }
+
+      const res = await api.analyze({
+        file_path: ds.file_path,
+        selected_issue_ids: opts.selectedIds ?? selectedIssueIds,
+        approval_confirmed: true,
+      });
       setAnalysis(res);
       setInspectPlan(null);
       setShowExecScript(false);
-      setSelected((prev) => ({ ...(prev || ds), rows: res.cleaning.rows_after, columns: res.cleaned.columns }));
-      setMessages((prev) => [...prev, {
+      setSelected((previous) => ({ ...(previous || ds), rows: res.cleaning.rows_after, columns: res.cleaned.columns }));
+      setMessages((previous) => [...previous, {
         id: crypto.randomUUID(),
         role: "assistant",
-        content: `Pipeline finished for ${ds.file_name}. Rows ${res.cleaning.rows_before.toLocaleString()} -> ${res.cleaning.rows_after.toLocaleString()} (${res.cleaning.rows_preserved_pct}%). Completeness ${res.cleaning.completeness_before_pct.toFixed(1)}% -> ${res.cleaning.completeness_after_pct.toFixed(1)}%. Audit actions ${res.cleaning.audit_entry_count}. ${opts?.skipCleaning ? "Cleaning skipped (raw analysis)." : "Confirmed cleaning script executed."}`,
+        content: `Approved analysis finished for ${ds.file_name}. Rows ${res.cleaning.rows_before.toLocaleString()} → ${res.cleaning.rows_after.toLocaleString()}. Completeness ${res.cleaning.completeness_before_pct.toFixed(1)}% → ${res.cleaning.completeness_after_pct.toFixed(1)}%. ${res.cleaning.audit_entry_count} audit actions recorded.`,
         executedScript: res.executed_script || null,
       }]);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Analysis failed.");
+      setError(e instanceof Error ? e.message : "The approved analysis could not be completed.");
     } finally {
       setAnalyzing(false);
     }
   }
 
+  function startNewAnalysis() {
+    setSelected(null);
+    setAnalysis(null);
+    setInspectPlan(null);
+    setSelectedIssueIds([]);
+    setShowPlanScript(false);
+    setPlanScriptViewed(false);
+    setEditingPlan(false);
+    setShowExecScript(false);
+    setExportPreviewOpen(false);
+    setShowAudit(false);
+    setError(null);
+    setRightPanel("inspector");
+    setMessages([{ id: "m0", role: "assistant", content: "Welcome to RowVault. Analysis stays local with Ollama by default. Load a dataset to inspect its profile, review the proposed Python/Pandas plan, and approve selected transformations before they are applied. Ask about trends or anomalies, then export a structured report to Obsidian. Chat uses structured, non-executable queries." }]);
+  }
+
+  function loadDemoDataset() {
+    setIsDemoMode(true);
+    setSelected(DEMO_DATASET);
+    setAnalysis(null);
+    setInspectPlan(null);
+    setSelectedIssueIds([]);
+    setView("overview");
+    setShowLanding(false);
+    setPage(1);
+    setGridQuery("");
+    setSortKey(null);
+    setError(null);
+    setRightPanel("inspector");
+    setMessages([{ id: "m0", role: "assistant", content: "Demo Mode is running on synthetic retail-order rows in this browser. No Python runtime, cloud model, or live customer data is involved." }]);
+    void runInspect(DEMO_DATASET);
+  }
+
   async function handleSelectSample(sample: DatasetItem) {
+    setIsDemoMode(sample.id === DEMO_DATASET.id);
     setSelected(sample);
     setAnalysis(null);
     setView("overview");
@@ -343,7 +445,14 @@ export default function Home() {
     setPage(1);
     setGridQuery("");
     setSortKey(null);
-    setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: "assistant", content: `Loaded sample: ${sample.file_name} (${sample.rows.toLocaleString()} rows, ${sample.columns} columns). Scanning for data issues...` }]);
+    setRightPanel("inspector");
+    setMessages((previous) => [...previous, {
+      id: crypto.randomUUID(),
+      role: "assistant",
+      content: sample.id === DEMO_DATASET.id
+        ? "Synthetic demo data loaded in this browser. No customer data is used; review the proposed Pandas plan before previewing its changes."
+        : `Loaded ${sample.file_name} (${sample.rows.toLocaleString()} rows, ${sample.columns} columns). RowVault is scanning the schema before proposing any changes.`,
+    }]);
     await runInspect(sample);
   }
 
@@ -366,6 +475,7 @@ export default function Home() {
         size_bytes: meta.size_bytes,
         file_name: meta.file_name,
       };
+      setIsDemoMode(false);
       setSelected(uploaded);
       setAnalysis(null);
       setView("overview");
@@ -383,14 +493,37 @@ export default function Home() {
   async function sendChat(text: string) {
     const msg = text.trim();
     if (!msg || chatBusy || voiceBusy) return;
+    if (!selected) {
+      setError("Load a dataset before asking RowVault to analyze it.");
+      setRightPanel("inspector");
+      setInspectorTab("schema");
+      return;
+    }
     const next: Msg[] = [...messages, { id: crypto.randomUUID(), role: "user", content: msg, source: "text" }];
     setMessages(next);
     setChatInput("");
+    if (isDemoMode && selected?.id === DEMO_DATASET.id) {
+      const demoRows = (analysis?.cleaned?.preview_rows || selected.demo_rows || []) as Row[];
+      const question = msg.toLowerCase();
+      const missingColumns = Object.keys(demoRows[0] || {}).map((column) => ({
+        column,
+        missing: demoRows.filter((row) => isNullish(row[column])).length,
+      })).filter((item) => item.missing > 0);
+      const revenueTotal = demoRows.reduce((total, row) => total + (parseNum(row.revenue) || 0), 0);
+      const outlierCount = demoRows.filter((row) => (parseNum(row.revenue) || 0) > 1500).length;
+      const answer = /trend|revenue|sales|total/.test(question)
+        ? `Demo insight — synthetic values, computed in this browser (not an LLM response). The visible sample contains ${demoRows.length} order rows and totals ${fmtNum(revenueTotal)} in revenue. One order is above the sample review threshold of 1,500.`
+        : /column|missing|quality|attention/.test(question)
+          ? `Demo insight — synthetic values, computed in this browser (not an LLM response). ${missingColumns.length ? missingColumns.map((item) => `${item.column}: ${item.missing} missing`).join("; ") : "No missing values remain in the current preview."} ${outlierCount} high-revenue row${outlierCount === 1 ? "" : "s"} exceed the sample review threshold.`
+          : `Demo insight — synthetic values, computed in this browser (not an LLM response). The sample has ${demoRows.length} rows and ${Object.keys(demoRows[0] || {}).length} columns. Review the proposed checks before applying the in-browser preview.`;
+      setMessages((previous) => [...previous, { id: crypto.randomUUID(), role: "assistant", content: answer }]);
+      return;
+    }
     setChatBusy(true);
     try {
       const history = next.slice(-10).map((m) => ({ role: m.role, content: m.content }));
-      const res = await api.chat({ message: msg, file_path: analysis?.cleaned?.file_path || selected?.file_path, history });
-      setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: "assistant", content: res.answer || "(no answer)", executedScript: (res as any).executed_script || null }]);
+      const res = await api.chat({ message: msg, file_path: analysis?.cleaned?.file_path || selected?.file_path, history, provider_mode: providerMode });
+      setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: "assistant", content: res.answer || "(no answer)", executedScript: res.executed_script || null }]);
     } catch (e) {
       setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: "assistant", content: `Request failed: ${e instanceof Error ? e.message : "unknown error"}` }]);
     } finally {
@@ -409,8 +542,9 @@ export default function Home() {
     if (Array.isArray(cleaned) && cleaned.length) return cleaned as Row[];
     const preview = analysis?.dataset?.preview_rows;
     if (Array.isArray(preview) && preview.length) return preview as Row[];
+    if (selected?.id === DEMO_DATASET.id && selected.demo_rows) return selected.demo_rows as Row[];
     return [] as Row[];
-  }, [analysis]);
+  }, [analysis, selected]);
   const columns = useMemo(() => {
     if (analysis?.cleaned?.columns && rows[0]) return Object.keys(rows[0]);
     const profiles = analysis?.dataset?.column_profiles?.map((c) => c.name);
@@ -478,21 +612,112 @@ export default function Home() {
     };
   }, [analysis, kpis, anomalies.length]);
 
-  async function saveBriefToObsidian() {
-    if (!execBrief || !analysis) return;
-    const content = `# Executive Brief — ${selected?.file_name || "Dataset"}
+  const reportMarkdown = useMemo(() => {
+    if (analysis?.report?.markdown) return analysis.report.markdown;
+    if (!analysis || !execBrief) return "# RowVault report\n\nRun an approved analysis to generate a report from this dataset.";
+    return `# RowVault report — ${selected?.file_name || "Dataset"}\n\n## Primary signal\n\n${execBrief.signal}\n\n## Data quality and risk\n\n${execBrief.risk}\n\n## Recommended next action\n\n${execBrief.action}\n\n## Cleaning summary\n\n- Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}\n- Completeness: ${analysis.cleaning.completeness_before_pct.toFixed(1)}% → ${analysis.cleaning.completeness_after_pct.toFixed(1)}%\n- Audit actions: ${analysis.cleaning.audit_entry_count}\n`;
+  }, [analysis, execBrief, selected?.file_name]);
 
-- Primary signal: ${execBrief.signal}
-- Data quality & risk: ${execBrief.risk}
-- Recommended next action: ${execBrief.action}
+  function downloadFile(filename: string, content: BlobPart, type: string) {
+    const objectUrl = URL.createObjectURL(new Blob([content], { type }));
+    const anchor = document.createElement("a");
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+  }
 
-Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before} (${analysis.cleaning.rows_preserved_pct}%)`;
+  function downloadDemoCsv() {
+    if (!rows.length || !columns.length) return;
+    const escapeCell = (value: unknown) => {
+      const raw = value === null || value === undefined ? "" : String(value);
+      const safe = /^[\s]*[=+@]/.test(raw) || (/^[\s]*-/.test(raw) && !/^[\s]*-\d+(?:\.\d+)?$/.test(raw)) ? `'${raw}` : raw;
+      return `"${safe.replaceAll('"', '""')}"`;
+    };
+    const csv = [columns.map(escapeCell).join(","), ...rows.map((row) => columns.map((column) => escapeCell(row[column])).join(","))].join("\r\n");
+    downloadFile("rowvault-synthetic-demo.csv", csv, "text/csv;charset=utf-8");
+  }
+
+  function downloadCsv() {
+    if (isDemoMode) {
+      downloadDemoCsv();
+      return;
+    }
+    if (backendOk !== true || !analysis) {
+      setError("Connect the local API and run an approved analysis before downloading the cleaned CSV.");
+      return;
+    }
+    const anchor = document.createElement("a");
+    anchor.href = artifactBase("cleaned");
+    anchor.rel = "noopener noreferrer";
+    anchor.target = "_blank";
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+  }
+
+  async function downloadChartPng() {
+    const svg = document.querySelector<SVGSVGElement>("#analysis-chart svg");
+    if (!svg) {
+      setError("Run or load an analysis before exporting a chart image.");
+      return;
+    }
     try {
-      const res = await api.exportObsidian({ title: `Executive Brief - ${selected?.file_name || "dataset"}`, content, dataset_name: selected?.file_name || null });
-      const msg = res.obsidian_path ? `Executive brief saved to Obsidian.\n${res.obsidian_path}` : "Executive brief saved to Obsidian.";
-      setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: "assistant", content: msg, obsidianPath: res.obsidian_path || null }]);
+      const styles = getComputedStyle(document.documentElement);
+      const markup = new XMLSerializer().serializeToString(svg).replace(/var\((--[^)]+)\)/g, (_match, token: string) => styles.getPropertyValue(token).trim() || "currentColor");
+      const svgUrl = URL.createObjectURL(new Blob([markup], { type: "image/svg+xml;charset=utf-8" }));
+      const image = new Image();
+      image.crossOrigin = "anonymous";
+      image.onload = () => {
+        const scale = 2;
+        const canvas = document.createElement("canvas");
+        canvas.width = image.naturalWidth * scale;
+        canvas.height = image.naturalHeight * scale;
+        const context = canvas.getContext("2d");
+        if (!context) {
+          URL.revokeObjectURL(svgUrl);
+          setError("This browser could not prepare the chart export.");
+          return;
+        }
+        context.scale(scale, scale);
+        context.fillStyle = styles.getPropertyValue("--surface").trim();
+        context.fillRect(0, 0, image.naturalWidth, image.naturalHeight);
+        context.drawImage(image, 0, 0);
+        canvas.toBlob((blob) => {
+          URL.revokeObjectURL(svgUrl);
+          if (blob) downloadFile("rowvault-analysis-chart.png", blob, "image/png");
+          else setError("The chart image could not be exported.");
+        }, "image/png");
+      };
+      image.onerror = () => {
+        URL.revokeObjectURL(svgUrl);
+        setError("The chart image could not be rendered for export.");
+      };
+      image.src = svgUrl;
+    } catch {
+      setError("The chart image could not be exported.");
+    }
+  }
+
+  async function saveBriefToObsidian() {
+    if (!analysis) return;
+    if (isDemoMode || backendOk !== true) {
+      const filename = isDemoMode ? "rowvault-synthetic-demo-report.md" : "rowvault-report.md";
+      downloadFile(filename, reportMarkdown, "text/markdown;charset=utf-8");
+      const message = isDemoMode
+        ? "Downloaded the synthetic demo report as Markdown. Connect the local API to write reports directly into your Obsidian vault."
+        : "The local API is offline, so the report was downloaded as Markdown instead of being written to Obsidian.";
+      setMessages((previous) => [...previous, { id: crypto.randomUUID(), role: "assistant", content: message }]);
+      return;
+    }
+    try {
+      const res = await api.exportObsidian({ title: `RowVault Brief - ${selected?.file_name || "dataset"}`, content: reportMarkdown, dataset_name: selected?.file_name || null });
+      const message = res.obsidian_path ? `Report saved to Obsidian.\n${res.obsidian_path}` : "Report saved to Obsidian.";
+      setMessages((previous) => [...previous, { id: crypto.randomUUID(), role: "assistant", content: message, obsidianPath: res.obsidian_path || null }]);
     } catch (e) {
-      setMicError(e instanceof Error ? e.message : "Failed to save brief to Obsidian.");
+      setMicError(e instanceof Error ? e.message : "The report could not be written to Obsidian.");
     }
   }
 
@@ -559,6 +784,7 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
         dataset_id: selected?.id,
         history,
         save_to_obsidian: false,
+        provider_mode: providerMode,
       });
       const transcript = res.transcript || "(empty transcript)";
       setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: "user", content: transcript, source: "voice" }]);
@@ -589,7 +815,7 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
     if (!msg.content.trim()) return;
     setObsidianBusyId(msg.id);
     try {
-      const title = `DataAI Insight - ${(selected?.file_name || "dataset").replace(/\.[^.]+$/, "")}`;
+      const title = `RowVault Insight - ${(selected?.file_name || "dataset").replace(/\.[^.]+$/, "")}`;
       const res = await api.exportObsidian({ title, content: msg.content, dataset_name: selected?.file_name || "dataset" });
       setMessages((prev) => prev.map((m) => m.id === msg.id ? { ...m, obsidianPath: res.obsidian_path || m.obsidianPath || "Saved" } : m));
     } catch (e) {
@@ -600,96 +826,99 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
   }
 
 
+  const paletteActions: PaletteAction[] = [
+    { label: "New analysis", detail: "Clear the active dataset and start a fresh session", shortcut: "N", run: startNewAnalysis },
+    { label: "Load synthetic demo", detail: "Open the built-in sample without the Python API", shortcut: "D", run: loadDemoDataset },
+    { label: "Upload CSV or Excel", detail: "Choose a local file for an API-backed analysis", shortcut: "U", run: () => fileRef.current?.click() },
+    { label: "Inspect current dataset", detail: selected ? "Scan the schema and prepare a reviewable cleaning plan" : "Load a dataset before scanning", shortcut: "I", run: () => { void runInspect(); } },
+    { label: "Open analyst", detail: "Ask focused questions about the active dataset", run: () => setRightPanel("analyst") },
+    { label: "Open data inspector", detail: "Review column types, missing values, and sample rows", run: () => { setRightPanel("inspector"); setInspectorTab("schema"); } },
+    { label: "Preview report", detail: "Review the structured Markdown export", run: () => { setRightPanel("inspector"); setInspectorTab("export"); if (analysis) setExportPreviewOpen(true); } },
+    { label: mounted && theme === "dark" ? "Switch to light theme" : "Switch to dark theme", detail: "Change the workspace appearance", run: () => setTheme(mounted && theme === "dark" ? "light" : "dark") },
+    { label: "Replay intro", detail: "Replay the RowVault opening sequence", run: () => setIntroVisible(true) },
+  ];
+  const overlayOpen = introVisible || commandOpen || exportPreviewOpen;
+
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
-      <div className="flex min-h-screen">
-        <aside className="hidden lg:flex w-[260px] shrink-0 flex-col border-r border-[var(--border)] bg-[var(--bg-subtle)]">
-          <button onClick={() => { setShowLanding(true); setView("overview"); }} className="h-14 px-4 flex items-center gap-3 border-b border-[var(--border)] w-full text-left hover:bg-[rgba(127,127,127,0.03)] transition-colors">
-            <div className="size-7 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] flex items-center justify-center text-[var(--accent)]">
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M2 3.5h5v9H2zM9 3.5h5v4H9zM9 9.5h5v3H9z" stroke="currentColor" strokeWidth="1.2" />
-              </svg>
-            </div>
-            <div className="min-w-0">
-              <p className="text-[14px] font-semibold tracking-[-0.02em] leading-none text-[var(--text)]">DataAI</p>
-              <p className="text-[11px] text-[var(--muted)] mt-1">Data workbench</p>
-            </div>
-          </button>
+      <div className="flex min-h-screen" inert={overlayOpen || undefined} aria-hidden={overlayOpen ? true : undefined}>
+        <aside aria-label="Workspace navigation" className={cn("hidden lg:flex shrink-0 flex-col border-r border-[var(--border)] bg-[var(--bg-subtle)] transition-[width] duration-200", navCollapsed ? "w-[72px]" : "w-[256px]")}>
+          <div className="h-14 px-3 flex items-center gap-2 border-b border-[var(--border)]">
+            <button onClick={startNewAnalysis} className="min-w-0 flex-1 flex items-center gap-3 text-left" aria-label="RowVault home">
+              <RowVaultMark className="shrink-0" size={30} />
+              {!navCollapsed && <span className="min-w-0"><span className="block text-[14px] font-semibold tracking-[-0.02em] leading-none">RowVault</span><span className="block text-[11px] text-[var(--muted)] mt-1">Private data workspace</span></span>}
+            </button>
+            <button onClick={() => setNavCollapsed((value) => !value)} aria-label={navCollapsed ? "Expand navigation" : "Collapse navigation"} title={navCollapsed ? "Expand navigation" : "Collapse navigation"} className="size-8 shrink-0 inline-flex items-center justify-center rounded-md text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)]">
+              <ChevronLeft size={15} className={cn("transition-transform", navCollapsed && "rotate-180")} />
+            </button>
+          </div>
 
           <div className="p-3 border-b border-[var(--border)]">
-            <p className="label-xs px-1 mb-2">Workspace</p>
-            <div className="space-y-0.5">
+            <button onClick={startNewAnalysis} title="Start a new analysis" className={cn("h-9 w-full inline-flex items-center justify-center gap-2 rounded-md bg-[var(--accent)] px-3 text-[12px] font-semibold text-[var(--accent-contrast)] hover:bg-[var(--accent-strong)] transition-colors", navCollapsed && "px-0")}>
+              <Plus size={14} />{!navCollapsed && "New analysis"}
+            </button>
+          </div>
+
+          <div className="p-3 border-b border-[var(--border)]">
+            {!navCollapsed && <p className="label-xs px-1 mb-2">Workspace</p>}
+            <div className="flex flex-col gap-1">
               {VIEWS.map((v) => {
                 const Icon = v.icon;
                 const active = view === v.id;
                 return (
-                  <button key={v.id} onClick={() => { setView(v.id); if (v.id === "overview" && !selected && !analysis) { setShowLanding(true); } else { setShowLanding(false); } }}
-                    className={cn("w-full flex items-center gap-2.5 px-2.5 py-2 rounded-md text-[13px] transition-colors",
-                      active ? "bg-[var(--surface)] text-[var(--text)] border border-[var(--border)] shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]" : "text-[var(--muted)] hover:text-[var(--text)] hover:bg-[rgba(127,127,127,0.06)] border border-transparent")}>
-                    <Icon size={15} className={active ? "text-[var(--accent)]" : ""} />
-                    <span>{v.label}</span>
-                    {v.id === "anomalies" && analysis && anomalies.length > 0 && (
-                      <span className="ml-auto text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-[var(--warning-soft)] text-[var(--warning)]">{anomalies.length}</span>
-                    )}
+                  <button key={v.id} onClick={() => { setView(v.id); if (v.id === "overview" && !selected && !analysis) setShowLanding(true); else setShowLanding(false); }}
+                    aria-current={active ? "page" : undefined} title={navCollapsed ? v.label : undefined}
+                    className={cn("relative w-full flex items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-[13px] transition-colors", navCollapsed && "justify-center px-0", active ? "text-[var(--text)]" : "text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)]")}>
+                    {active && <motion.span layoutId="rowvault-nav-active" transition={{ type: "spring", stiffness: 500, damping: 38 }} className="absolute left-0 top-1/2 h-5 w-0.5 -translate-y-1/2 rounded-full bg-[var(--accent)]" />}
+                    <Icon size={15} className={cn("relative shrink-0", active && "text-[var(--accent)]")} />
+                    {!navCollapsed && <span className="relative flex-1">{v.label}</span>}
+                    {!navCollapsed && v.id === "anomalies" && analysis && anomalies.length > 0 && <span className="ml-auto text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-[var(--warning-soft)] text-[var(--warning)]">{anomalies.length}</span>}
                   </button>
                 );
               })}
             </div>
           </div>
 
-          <div className="p-3 border-b border-[var(--border)]">
-            <div className="flex items-center justify-between px-1 mb-2">
-              <p className="label-xs">Datasets</p>
-              <span className="text-[10px] font-mono-num text-[var(--muted-2)]">{filteredSamples.length}</span>
-            </div>
-            <div className="relative mb-2">
-              <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--muted-2)]" />
-              <input value={datasetQuery} onChange={(e) => setDatasetQuery(e.target.value)} placeholder="Filter datasets"
-                className="w-full h-8 rounded-md border border-[var(--border)] bg-[var(--surface)] pl-8 pr-2 text-[12px] placeholder:text-[var(--muted-2)] outline-none focus:border-[var(--border-strong)]" />
-            </div>
-            <div className="space-y-1 max-h-[320px] overflow-auto scroll-thin pr-1">
-              {loadingSamples ? (
-                <><div className="h-14 rounded-md bg-[var(--surface-3)] border border-[var(--border)] animate-pulse" /><div className="h-14 rounded-md bg-[var(--surface-3)] border border-[var(--border)] animate-pulse" /></>
-              ) : filteredSamples.map((s) => {
-                const active = selected?.file_path === s.file_path;
-                return (
-                  <button key={s.id} onClick={() => void handleSelectSample(s)}
-                    className={cn("w-full text-left px-2.5 py-2 rounded-md border transition-colors",
-                      active ? "bg-[var(--surface)] border-[var(--border-strong)]" : "bg-transparent border-transparent hover:bg-[rgba(127,127,127,0.06)] hover:border-[var(--border)]")}>
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="text-[12px] font-medium truncate text-[var(--text)]">{s.name}</p>
-                      {active && <span className="size-1.5 rounded-full bg-[var(--accent)] shrink-0" />}
-                    </div>
-                    <p className="mt-1 text-[11px] text-[var(--muted)] font-mono-num">{s.rows} rows · {s.columns} cols</p>
-                  </button>
-                );
+          <div className="p-3 border-b border-[var(--border)] min-h-0">
+            {!navCollapsed && <div className="flex items-center justify-between px-1 mb-2"><p className="label-xs">Datasets</p><span className="text-[10px] font-mono-num text-[var(--muted-2)]">{filteredSamples.length}</span></div>}
+            {!navCollapsed && <div className="relative mb-2"><Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--muted-2)]" /><input value={datasetQuery} onChange={(event) => setDatasetQuery(event.target.value)} aria-label="Filter datasets" placeholder="Filter datasets" className="w-full h-8 rounded-md border border-[var(--border)] bg-[var(--surface)] pl-8 pr-2 text-[12px] placeholder:text-[var(--muted-2)] outline-none focus:border-[var(--border-strong)]" /></div>}
+            <div className="flex flex-col gap-1 max-h-[320px] overflow-auto scroll-thin pr-1">
+              {loadingSamples && !samples.length ? <p className="px-2 py-3 text-[11px] text-[var(--muted)]">Loading datasets…</p> : filteredSamples.map((sample) => {
+                const active = selected?.file_path === sample.file_path;
+                return <button key={sample.id} onClick={() => void handleSelectSample(sample)} title={navCollapsed ? `${sample.name} · ${sample.rows} rows` : undefined} className={cn("w-full rounded-md border text-left transition-colors", navCollapsed ? "size-10 mx-auto flex items-center justify-center" : "px-2.5 py-2", active ? "bg-[var(--surface)] border-[var(--border-strong)]" : "border-transparent hover:bg-[var(--surface-2)] hover:border-[var(--border)]")}>
+                  {navCollapsed ? <Database size={15} className={active ? "text-[var(--accent)]" : "text-[var(--muted)]"} /> : <><span className="flex items-center justify-between gap-2"><span className="truncate text-[12px] font-medium">{sample.name}</span>{active && <span className="size-1.5 rounded-full bg-[var(--accent)] shrink-0" />}</span><span className="mt-1 block text-[10px] font-mono-num text-[var(--muted)]">{sample.id === DEMO_DATASET.id ? "SYNTHETIC · BROWSER DEMO" : `${sample.rows.toLocaleString()} rows · ${sample.columns} columns`}</span></>}
+                </button>;
               })}
-              {!loadingSamples && filteredSamples.length === 0 && <p className="px-2 py-3 text-[12px] text-[var(--muted)]">No datasets match.</p>}
+              {!loadingSamples && filteredSamples.length === 0 && !navCollapsed && <p className="px-2 py-3 text-[12px] leading-5 text-[var(--muted)]">No datasets match that filter. Clear it or upload a CSV/XLSX to start a private analysis.</p>}
             </div>
           </div>
 
-          <div className="p-3 border-b border-[var(--border)]">
-            <p className="label-xs px-1 mb-2">Exports</p>
-            <div className="grid grid-cols-2 gap-1.5">
-              {([["cleaned", "Cleaned CSV"], ["report", "Report"], ["audit", "Audit log"], ["excel", "Excel"]] as const).map(([key, label]) => (
-                <a key={key} href={artifactBase(key)} className="h-8 px-2 inline-flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[11px] text-[var(--muted)] hover:text-[var(--text)] hover:border-[var(--border-strong)] transition-colors">
-                  <Download size={12} />{label}
-                </a>
-              ))}
-            </div>
-          </div>
+          {!navCollapsed && <div className="px-4 py-3 border-b border-[var(--border)]">
+            <p className="label-xs mb-2">Recent session</p>
+            {selected ? <button onClick={() => { setView("overview"); setShowLanding(false); }} className="w-full text-left text-[12px] truncate text-[var(--text)] hover:text-[var(--accent)]">{selected.file_name}</button> : <p className="text-[11px] leading-5 text-[var(--muted)]">Open a dataset and its current session will appear here.</p>}
+            {analysis && <p className="mt-1 text-[10px] text-[var(--muted)]">{analysis.cleaning.rows_after.toLocaleString()} cleaned rows · {analysis.cleaning.audit_entry_count} audit actions</p>}
+          </div>}
 
-          <div className="mt-auto p-3">
-            <div className="rounded-md border border-[var(--border)] bg-[var(--surface)] p-3">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-[12px] font-medium">API connection</p>
-                <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--muted)]">
-                  <ToneDot tone={backendOk ? "good" : backendOk === false ? "bad" : "warn"} />
-                  {backendOk ? "Connected" : backendOk === false ? "Offline" : "Checking"}
-                </span>
-              </div>
-              <p className="mt-1.5 text-[11px] text-[var(--muted-2)] font-mono-num truncate">{api.base.replace(/^https?:\/\//, "")}</p>
+          <div className="mt-auto p-3 flex flex-col gap-2">
+            {!navCollapsed && <div className="rounded-md border border-[var(--border)] bg-[var(--surface)] p-3">
+              <label htmlFor="engine-nav" className="label-xs mb-2 block">Analysis engine</label>
+              <select id="engine-nav" value={providerMode} onChange={(event) => setProviderMode(event.target.value)} className="h-9 w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2 text-[12px] outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]">
+                <option value="Local Ollama (Offline - Default)">Ollama · local-first</option>
+                <option value="Built-in Gemini API (.env)">Gemini · cloud API</option>
+              </select>
+              <p className="mt-2 text-[10px] leading-4 text-[var(--muted)]">{providerMode.startsWith("Local") ? "Ollama keeps model prompts on this machine." : "Gemini sends requests to Google’s API. Choose it only when cloud processing is acceptable."}</p>
+            </div>}
+            <div className="relative">
+              {settingsOpen && <div role="menu" aria-label="Workspace settings" className={cn("absolute bottom-full mb-2 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] p-1 shadow-xl", navCollapsed ? "left-0 w-48" : "left-0 right-0")}>
+                <button role="menuitem" onClick={() => { setSettingsOpen(false); setIntroVisible(true); }} className="w-full rounded px-2.5 py-2 text-left text-[12px] hover:bg-[var(--surface-2)]">Replay intro</button>
+                <button role="menuitem" onClick={() => { setTheme(mounted && theme === "dark" ? "light" : "dark"); setSettingsOpen(false); }} className="w-full rounded px-2.5 py-2 text-left text-[12px] hover:bg-[var(--surface-2)]">Switch to {mounted && theme === "dark" ? "light" : "dark"} theme</button>
+              </div>}
+              <button onClick={() => setSettingsOpen((value) => !value)} aria-haspopup="menu" aria-expanded={settingsOpen} title={navCollapsed ? "Settings" : undefined} className={cn("h-9 w-full inline-flex items-center gap-2 rounded-md px-2.5 text-[12px] text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]", navCollapsed && "justify-center px-0")}><Settings size={14} />{!navCollapsed && "Settings"}</button>
             </div>
+            {!navCollapsed && <div className="flex items-center justify-between gap-2 border-t border-[var(--border)] pt-2 text-[11px] text-[var(--muted)]">
+              <span className="inline-flex items-center gap-2"><ToneDot tone={backendOk ? "good" : backendOk === false ? "warn" : "warn"} />{backendOk ? "Local API connected" : backendOk === false ? "Demo ready · API offline" : "Checking local API"}</span>
+              <span className="font-mono-num">{api.base.replace(/^https?:\/\//, "")}</span>
+            </div>}
           </div>
         </aside>
 
@@ -706,29 +935,30 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
               {analyzing && <span className="inline-flex items-center gap-1.5 ml-2 text-[11px] text-[var(--muted)]"><Loader2 size={12} className="animate-spin" />Running</span>}
             </div>
             <div className="flex items-center gap-2">
-              <button onClick={() => setTheme(mounted && theme === "dark" ? "light" : "dark")}
-                className="size-8 inline-flex items-center justify-center rounded-md border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--text)] transition-colors"
-                aria-label="Toggle theme" title="Toggle theme">
+              <select value={providerMode} onChange={(event) => setProviderMode(event.target.value)} aria-label="Analysis engine" className="h-8 max-w-[138px] rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11px] lg:hidden">
+                <option value="Local Ollama (Offline - Default)">Ollama · local</option>
+                <option value="Built-in Gemini API (.env)">Gemini · cloud</option>
+              </select>
+              <button onClick={() => setCommandOpen(true)} title="Search workspace · Ctrl/⌘ K" aria-label="Open command palette" className="h-8 px-2.5 hidden sm:inline-flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[12px] text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)]">
+                <Command size={13} /><span className="hidden xl:inline">Search</span><kbd className="rounded border border-[var(--border)] px-1 py-0.5 font-mono text-[9px]">⌘K</kbd>
+              </button>
+              <button onClick={() => setTheme(mounted && theme === "dark" ? "light" : "dark")} className="size-8 inline-flex items-center justify-center rounded-md border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--text)] transition-colors" aria-label="Toggle theme" title="Toggle theme">
                 {mounted && theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
               </button>
-              <button onClick={() => fileRef.current?.click()}
-                className="h-8 px-3 inline-flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-2)] text-[13px] transition-colors">
-                {uploading ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}
-                <span className="hidden sm:inline">Upload</span>
+              <button onClick={() => fileRef.current?.click()} className="h-8 px-3 inline-flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-2)] text-[13px] transition-colors">
+                {uploading ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}<span className="hidden sm:inline">Upload</span>
               </button>
-              <input ref={fileRef} type="file" accept=".csv,.xlsx,.xls" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; if (f) void handleUpload(f); }} />
-              <button onClick={() => void runAnalysis()} disabled={!selected || analyzing}
-                className="h-8 px-3 inline-flex items-center gap-2 rounded-md bg-[#18181b] text-white dark:bg-[#f4f4f5] dark:text-[#09090b] text-[13px] font-medium hover:opacity-90 disabled:bg-[var(--surface-3)] disabled:text-[var(--muted-2)] disabled:border disabled:border-[var(--border)] disabled:opacity-100 disabled:cursor-not-allowed transition-colors">
-                {analyzing ? <Loader2 size={14} className="animate-spin" /> : <ArrowUpRight size={14} />}
-                {analyzing ? "Running..." : "Run pipeline"}
+              <input ref={fileRef} type="file" accept=".csv,.xlsx,.xls" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) void handleUpload(file); }} />
+              <button onClick={() => inspectPlan ? (setShowPlanScript(true), setPlanScriptViewed(true), document.getElementById("script-review")?.scrollIntoView({ behavior: "smooth", block: "center" })) : void runInspect()} disabled={!selected || analyzing || inspectLoading} className="h-8 shrink-0 whitespace-nowrap px-3 inline-flex items-center gap-2 rounded-md bg-[var(--accent)] text-[var(--accent-contrast)] text-[12px] font-semibold hover:bg-[var(--accent-strong)] disabled:bg-[var(--surface-3)] disabled:text-[var(--muted-2)] disabled:cursor-not-allowed transition-colors">
+                {inspectLoading ? <Loader2 size={14} className="animate-spin" /> : <ArrowUpRight size={14} />}{inspectLoading ? "Scanning" : inspectPlan ? "Review script" : "Inspect dataset"}
               </button>
             </div>
           </header>
 
           {backendOk === false && (
-            <div className="mx-4 sm:mx-5 mt-4 rounded-md border border-[rgba(220,38,38,0.25)] bg-[var(--negative-soft)] px-3 py-2.5 text-[12px] text-[var(--negative)] flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2"><AlertCircle size={14} /><span>FastAPI backend is not reachable. Start the API server on <span className="font-mono-num">{api.base}</span>.</span></div>
-              <button onClick={() => void loadSamples()} className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded border border-[rgba(220,38,38,0.25)] hover:bg-[rgba(220,38,38,0.06)] text-[11px] font-medium"><RefreshCw size={12} />Retry</button>
+            <div className="mx-4 sm:mx-5 mt-4 rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-[12px] text-[var(--muted)] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2"><AlertCircle size={14} className="text-[var(--accent)]" /><span><strong className="font-medium text-[var(--text)]">Local API offline.</strong> The synthetic demo still works in this browser; live analysis and direct Obsidian writing need the local API at <span className="font-mono-num">{api.base}</span>.</span></div>
+              <button onClick={() => void loadSamples()} className="h-7 px-2.5 shrink-0 inline-flex items-center gap-1.5 rounded border border-[var(--border)] hover:bg-[var(--surface-2)] text-[11px] font-medium"><RefreshCw size={12} />Retry</button>
             </div>
           )}
 
@@ -742,23 +972,31 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
 
               <div className="flex items-end justify-between gap-4 flex-wrap">
                 <div>
-                  {selected && (
-                    <div className="flex items-center gap-2 text-[12px] text-[var(--muted)] mb-1">
-                      <span className="font-mono-num">{selected.rows.toLocaleString()} rows</span>
-                      <span className="text-[var(--muted-2)]">/</span>
-                      <span className="font-mono-num">{selected.columns} columns</span>
-                      {selected.file_name && <><span className="text-[var(--muted-2)]">/</span><span className="font-mono-num truncate max-w-[260px]">{selected.file_name}</span></>}
-                    </div>
-                  )}
-                  <h1 className="text-[22px] font-semibold tracking-[-0.02em] leading-tight">{analysis ? "Pipeline results" : "Dataset workspace"}</h1>
-                  <p className="mt-1 text-[13px] text-[var(--muted)] max-w-2xl">
+                  {selected && <div className="mb-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--muted)]">
+                    <span className="font-mono-num">{selected.rows.toLocaleString()} rows</span><span aria-hidden="true" className="text-[var(--muted-2)]">/</span><span className="font-mono-num">{selected.columns} columns</span><span aria-hidden="true" className="text-[var(--muted-2)]">/</span><span className="max-w-[260px] truncate font-mono-num">{selected.file_name}</span>
+                    {isDemoMode && <span className="rounded border border-[var(--accent-soft)] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[9px] font-medium uppercase tracking-wide text-[var(--accent)]">Synthetic demo</span>}
+                  </div>}
+                  <h1 className="text-[24px] font-semibold tracking-[-0.03em] leading-tight text-balance">{analysis ? "Analysis results" : selected ? "Dataset workspace" : "Your data. Under your control."}</h1>
+                  <p className="mt-1 max-w-2xl text-[13px] leading-6 text-[var(--muted)]">
                     {analysis
-                      ? `Source ${cleaning?.rows_before.toLocaleString()} rows. Cleaned ${cleaning?.rows_after.toLocaleString()} rows. ${cleaning?.audit_entry_count.toLocaleString()} audit actions recorded.`
-                      : "Select a sample or upload a CSV/XLSX file, then run the pipeline to clean, profile, and inspect the output."}
+                      ? `${cleaning?.rows_before.toLocaleString()} source rows · ${cleaning?.rows_after.toLocaleString()} output rows · ${cleaning?.audit_entry_count.toLocaleString()} audit actions recorded.`
+                      : selected
+                        ? isDemoMode ? "Synthetic sample loaded in-browser. Inspect the schema, review the proposed Pandas plan, then approve a local preview." : "Schema scan first. Review the proposed Python/Pandas plan and selected checks before RowVault applies any changes."
+                        : "A local-first analyst for sensitive datasets. Start with a synthetic sample or open a file from your machine."}
                   </p>
                 </div>
-
               </div>
+
+              <ol aria-label="Analysis workflow" className="grid grid-cols-2 gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 sm:grid-cols-5">
+                {["Choose data", "Scan schema", "Review plan", "Approve changes", "Export report"].map((step, index) => {
+                  const activeStep = analysis ? 4 : analyzing ? 3 : inspectPlan ? 2 : selected ? 1 : 0;
+                  const complete = index < activeStep;
+                  const active = index === activeStep;
+                  return <li key={step} aria-current={active ? "step" : undefined} className={cn("flex items-center gap-2 rounded-md px-2 py-2 text-[11px]", active ? "bg-[var(--accent-soft)] text-[var(--text)]" : "text-[var(--muted)]")}>
+                    <span className={cn("flex size-5 shrink-0 items-center justify-center rounded-full border font-mono text-[9px]", complete ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-contrast)]" : active ? "border-[var(--accent)] text-[var(--accent)]" : "border-[var(--border-strong)] text-[var(--muted-2)]")}>{complete ? <Check size={11} /> : String(index + 1).padStart(2, "0")}</span><span className="leading-4">{step}</span>
+                  </li>;
+                })}
+              </ol>
 
               {inspectPlan && (
                 <section className="border border-[var(--border-strong)] rounded-lg bg-[var(--surface)] overflow-hidden">
@@ -769,17 +1007,14 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                         <p className="text-[13px] font-medium text-[var(--text)]">Pre-flight cleaning plan</p>
                         <span className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--muted)] font-mono">{inspectPlan.issues.length} checks</span>
                       </div>
-                      <p className="text-[12px] text-[var(--muted)] mt-1">Review detected issues and the exact Python script before any data is modified.</p>
+                      <p className="text-[12px] text-[var(--muted)] mt-1">Review the proposed Python/Pandas plan and selected checks before approving. RowVault applies only the selected, validated transformations; chat never executes generated code.</p>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <button onClick={() => void runAnalysis(undefined, { skipCleaning: true, selectedIds: [] })} disabled={analyzing}
-                        className="h-9 px-3 rounded-md border border-[var(--border-strong)] bg-transparent text-[12px] font-medium text-[var(--text)] hover:bg-[var(--surface-2)] disabled:opacity-50 transition-colors">
-                        Skip cleaning (analyze raw)
-                      </button>
-                      <button onClick={() => void runAnalysis(undefined, { skipCleaning: false, selectedIds: selectedIssueIds })} disabled={analyzing || inspectLoading}
-                        className="h-9 px-3 rounded-md bg-[var(--accent)] text-white text-[12px] font-medium hover:bg-[var(--accent-strong)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors inline-flex items-center gap-2">
-                        {analyzing ? <Loader2 size={14} className="animate-spin" /> : <Play size={13} />}
-                        Approve & Run Script
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button onClick={() => setEditingPlan((value) => !value)} disabled={analyzing} className="h-9 rounded-md border border-[var(--border)] px-3 text-[11px] font-medium text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)] disabled:opacity-50">{editingPlan ? "Done editing" : "Edit checks"}</button>
+                      <button onClick={() => { setInspectPlan(null); setSelectedIssueIds([]); setPlanScriptViewed(false); setShowPlanScript(false); setError(null); }} disabled={analyzing} className="h-9 rounded-md border border-[var(--border)] px-3 text-[11px] font-medium text-[var(--muted)] hover:border-[var(--negative)] hover:text-[var(--negative)] disabled:opacity-50">Reject</button>
+                      <button onClick={() => void runAnalysis(undefined, { approved: true, selectedIds: selectedIssueIds })} disabled={analyzing || inspectLoading || !planScriptViewed || !inspectPlan.proposed_script.trim()} className="inline-flex h-9 items-center gap-2 rounded-md bg-[var(--accent)] px-3 text-[11px] font-semibold text-[var(--accent-contrast)] hover:bg-[var(--accent-strong)] disabled:cursor-not-allowed disabled:opacity-45 transition-colors">
+                        {analyzing ? <Loader2 size={14} className="animate-spin" /> : <Check size={13} />}
+                        {analyzing ? "Applying approved checks…" : isDemoMode ? "Approve & preview" : "Approve & apply"}
                       </button>
                     </div>
                   </div>
@@ -788,13 +1023,14 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                       const checked = selectedIssueIds.includes(issue.id);
                       const disabled = issue.id === "no_major_issues";
                       return (
-                        <label key={issue.id} className={cn("flex items-start gap-3 px-4 py-3", !disabled && "cursor-pointer hover:bg-[var(--surface-2)]/60")}>
-                          <input type="checkbox" checked={disabled ? true : checked} disabled={disabled}
-                            onChange={(e) => {
+                        <label key={issue.id} className={cn("flex items-start gap-3 px-4 py-3", !disabled && editingPlan && "cursor-pointer hover:bg-[var(--surface-2)]/60")}>
+                          <input type="checkbox" checked={disabled ? true : checked} disabled={disabled || !editingPlan} aria-label={`${issue.title} cleaning check`}
+                            onChange={(event) => {
                               if (disabled) return;
-                              setSelectedIssueIds((prev) => e.target.checked ? [...prev, issue.id] : prev.filter((x) => x !== issue.id));
+                              setPlanScriptViewed(false);
+                              setSelectedIssueIds((previous) => event.target.checked ? [...previous, issue.id] : previous.filter((id) => id !== issue.id));
                             }}
-                            className="mt-0.5 h-4 w-4 rounded border-[var(--border-strong)] accent-[var(--accent)]" />
+                            className="mt-0.5 size-4 rounded border-[var(--border-strong)] accent-[var(--accent)] disabled:opacity-80" />
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-2 flex-wrap">
                               <p className="text-[12px] font-medium text-[var(--text)]">{issue.title}</p>
@@ -807,42 +1043,36 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                       );
                     })}
                   </div>
-                  <div className="border-t border-[var(--border)] px-4 py-3">
-                    <button onClick={() => setShowPlanScript((v) => !v)} className="inline-flex items-center gap-2 text-[12px] font-medium text-[var(--text)] hover:text-[var(--accent)]">
-                      <Code2 size={14} />
-                      {showPlanScript ? "Hide Python Script" : "Preview Python Script"}
+                  <div id="script-review" className="border-t border-[var(--border)] px-4 py-3">
+                    <button onClick={() => { const next = !showPlanScript; setShowPlanScript(next); if (next) setPlanScriptViewed(true); }} aria-expanded={showPlanScript} aria-controls="proposed-python-code" className="inline-flex items-center gap-2 text-[12px] font-medium text-[var(--text)] hover:text-[var(--accent)]">
+                      <Code2 size={14} />{showPlanScript ? "Hide proposed Python" : "Review proposed Python"}
                       <ChevronDown size={14} className={cn("transition-transform", showPlanScript && "rotate-180")} />
                     </button>
+                    <p className="mt-1 text-[10px] leading-4 text-[var(--muted)]">Open the code preview before approval. Editing checks only changes which approved operations run; RowVault never executes chat-generated code.</p>
                     {showPlanScript && (
-                      <div className="mt-3 rounded-md border border-[var(--border)] bg-[#0B1220] overflow-hidden">
-                        <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-white/10">
-                          <span className="text-[10px] font-mono uppercase tracking-[0.06em] text-slate-400">proposed_cleaning.py</span>
+                      <div id="proposed-python-code" className="mt-3 overflow-hidden rounded-md border border-[var(--border)] bg-[var(--bg-subtle)]">
+                        <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] px-3 py-2">
+                          <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--muted)]">proposed_cleaning.py · read only</span>
                           <div className="flex items-center gap-2">
-                            <button onClick={() => { void navigator.clipboard.writeText(inspectPlan.proposed_script || ""); setCopiedScriptKey("plan"); setTimeout(()=>setCopiedScriptKey(null),1200); }}
-                              className="h-7 px-2 rounded border border-white/10 text-[11px] text-slate-300 hover:text-white hover:bg-white/5 inline-flex items-center gap-1.5"><Copy size={12} />{copiedScriptKey==="plan"?"Copied":"Copy"}</button>
-                            <button onClick={() => { const blob = new Blob([inspectPlan.proposed_script || ""], {type:"text/x-python"}); const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download="dataai_cleaning_plan.py"; a.click(); URL.revokeObjectURL(a.href); }}
-                              className="h-7 px-2 rounded border border-white/10 text-[11px] text-slate-300 hover:text-white hover:bg-white/5 inline-flex items-center gap-1.5"><Download size={12} />Download .py</button>
+                            <button onClick={() => { void navigator.clipboard.writeText(inspectPlan.proposed_script || ""); setCopiedScriptKey("plan"); window.setTimeout(() => setCopiedScriptKey(null), 1200); }} className="inline-flex h-7 items-center gap-1.5 rounded border border-[var(--border)] px-2 text-[11px] text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"><Copy size={12} />{copiedScriptKey === "plan" ? "Copied" : "Copy"}</button>
+                            <button onClick={() => downloadFile("rowvault-cleaning-plan.py", inspectPlan.proposed_script || "", "text/x-python;charset=utf-8")} className="inline-flex h-7 items-center gap-1.5 rounded border border-[var(--border)] px-2 text-[11px] text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"><Download size={12} />Download</button>
                           </div>
                         </div>
-                        <pre className="p-3 overflow-x-auto text-[11px] leading-5 font-mono text-slate-200"><code>{inspectPlan.proposed_script}</code></pre>
+                        <div className="max-h-[420px] overflow-auto"><PythonCodePreview code={inspectPlan.proposed_script || ""} /></div>
                       </div>
                     )}
+                    {isDemoMode && <p className="mt-2 text-[10px] leading-4 text-[var(--muted-2)]">The demo shows the same Pandas proposal, then previews the selected changes in-browser. No Python process starts while the API is offline.</p>}
                   </div>
                 </section>
               )}
 
-              <section className="grid grid-cols-2 xl:grid-cols-4 gap-px bg-[var(--border)] border border-[var(--border)] rounded-lg overflow-hidden">
-                {kpis.map((k) => (
-                  <div key={k.label} className="bg-[var(--surface)] p-4">
-                    <div className="flex items-center justify-between gap-3">
-                      <p className="label-xs">{k.label}</p>
-                      <ToneDot tone={k.tone} />
-                    </div>
-                    <p className="mt-3 text-[28px] leading-none font-semibold tracking-[-0.02em] font-mono-num"><KpiValue value={Number(k.value)} display={k.display} /></p>
-                    <p className="mt-2 text-[12px] text-[var(--muted)]">{k.note}</p>
-                  </div>
-                ))}
-              </section>
+              {(selected || analysis) && <section aria-label="Dataset indicators" className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--border)] xl:grid-cols-4">
+                {kpis.map((k) => <div key={k.label} className="bg-[var(--surface)] p-4">
+                  <div className="flex items-center justify-between gap-3"><p className="label-xs">{k.label}</p><ToneDot tone={k.tone} /></div>
+                  <p className="mt-3 font-mono-num text-[26px] font-semibold leading-none tracking-[-0.02em]"><KpiValue value={Number(k.value)} display={k.display} /></p>
+                  <p className="mt-2 text-[12px] leading-5 text-[var(--muted)]">{k.note}</p>
+                </div>)}
+              </section>}
 
               {execBrief && analysis && !showLanding && (
                 <section className="panel rounded-lg p-4 sm:p-5 border-l-2 border-l-[var(--accent)]">
@@ -868,8 +1098,8 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                       </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      <button onClick={() => void saveBriefToObsidian()} className="h-8 px-3 inline-flex items-center gap-2 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] text-[12px] text-[var(--text)] hover:bg-[var(--surface-2)] transition-colors">
-                        <BookmarkPlus size={14} />Save brief to Obsidian
+                      <button onClick={() => setExportPreviewOpen(true)} className="h-8 px-3 inline-flex items-center gap-2 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] text-[12px] text-[var(--text)] hover:bg-[var(--surface-2)] transition-colors">
+                        <BookmarkPlus size={14} />Preview report
                       </button>
                     </div>
                   </div>
@@ -879,15 +1109,15 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
               {(!selected || showLanding) && (
                 <section className="grid grid-cols-1 xl:grid-cols-2 gap-4">
                   <div className="panel rounded-lg p-6 sm:p-7">
-                    <p className="label-xs mb-3 text-[var(--accent)]">Autonomous BI analyst</p>
+                    <p className="label-xs mb-3 text-[var(--accent)]">Local-first autonomous data analyst</p>
                     <h2 className="text-[30px] sm:text-[36px] font-semibold tracking-[-0.03em] leading-[1.08] max-w-xl">
-                      Clean messy data. <span className="text-[var(--muted)]">Trust every number.</span>
+                      Your data stays yours. <span className="text-[var(--muted)]">Every change stays visible.</span>
                     </h2>
                     <p className="mt-4 text-[14px] leading-7 text-[var(--muted)] max-w-xl">
-                      Autonomous data cleaning, anomaly detection, and voice-driven BI — locally and privately. Upload a CSV/XLSX file and DataAI preserves rows, logs every change, and produces a decision-ready brief.
+                      RowVault analyzes sensitive datasets with Ollama on your machine by default. Inspect the proposed Python/Pandas plan and approve selected checks before transformations are applied. Automate cleaning and visualizations, then export structured reports to Obsidian. Choose Gemini only when cloud processing is acceptable.
                     </p>
                     <div className="mt-5 flex flex-wrap gap-2 text-[12px] text-[var(--muted)]">
-                      {["Row-preserving cleaning", "Audit log for every change", "Voice commands (AZ/EN)", "Export to Obsidian"].map((t) => (
+                      {["Local Ollama by default", "Review before cleaning", "Auditable transformations", "Obsidian-ready reports"].map((t) => (
                         <span key={t} className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--surface-2)]">
                           <span className="size-1.5 rounded-full bg-[var(--positive)]" />{t}
                         </span>
@@ -936,8 +1166,8 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                   <div className="panel rounded-lg p-6 sm:p-7 flex flex-col">
                     <div className="flex items-start justify-between gap-3 mb-4">
                       <div>
-                        <p className="label-xs mb-2">How DataAI works</p>
-                        <h3 className="text-[18px] font-semibold tracking-[-0.01em]">From raw file to decision-ready brief</h3>
+                        <p className="label-xs mb-2">How RowVault works</p>
+                        <h3 className="text-[18px] font-semibold tracking-[-0.01em]">From private dataset to trusted report</h3>
                       </div>
                       <span className="text-[11px] font-mono-num text-[var(--muted)] border border-[var(--border)] rounded px-2 py-1">local pipeline</span>
                     </div>
@@ -945,11 +1175,11 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                     <div className="rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] p-4">
                       <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr_auto_1fr] items-center gap-3">
                         {[
-                          { icon: FileSpreadsheet, title: "Messy CSV / Excel", sub: "mixed types, nulls, duplicates" },
+                          { icon: FileSpreadsheet, title: "Private CSV / Excel", sub: "your source stays yours" },
                           null,
-                          { icon: Workflow, title: "Cleaning & audit engine", sub: "row-preserving transforms" },
+                          { icon: Code2, title: "Script review gate", sub: "inspect every change first" },
                           null,
-                          { icon: ShieldCheck, title: "KPIs, anomalies, brief", sub: "charts + Obsidian export" },
+                          { icon: ShieldCheck, title: "Audited report", sub: "charts + Obsidian export" }
                         ].map((node, i) => node === null ? (
                           <div key={i} className="hidden sm:flex items-center justify-center">
                             <div className="h-px w-full min-w-[28px] bg-[var(--border-strong)] relative overflow-hidden">
@@ -965,7 +1195,7 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                         ))}
                       </div>
                       <div className="mt-4 grid grid-cols-3 gap-2">
-                        {["Schema scan", "Normalize & audit", "Analyze & explain"].map((step, i) => (
+                        {["Schema scan", "Review Python", "Approve & export"].map((step, i) => (
                           <div key={step} className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2">
                             <div className="flex items-center gap-2">
                               <span className="font-mono-num text-[10px] text-[var(--muted-2)]">0{i+1}</span>
@@ -977,58 +1207,17 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                       </div>
                     </div>
 
-                    <div className="mt-4 rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] overflow-hidden">
-                      <div className="px-3 py-2 border-b border-[var(--border)] flex items-center justify-between gap-3">
-                        <div>
-                          <p className="text-[12px] font-medium">Product walkthrough</p>
-                          <p className="text-[11px] text-[var(--muted)]">Interactive preview (plays /demo.mp4 if added)</p>
-                        </div>
-                        <button onClick={() => {
-                          setDemoVideoMode(true);
-                          if (demoVideoAvailable === null) {
-                            fetch("/demo.mp4", { method: "HEAD" }).then(r => setDemoVideoAvailable(r.ok)).catch(() => setDemoVideoAvailable(false));
-                          }
-                          setWalkthroughPlaying((v) => !v);
-                        }} className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[11px] text-[var(--muted)] hover:text-[var(--text)]">
-                          {walkthroughPlaying ? <Pause size={12} /> : <Play size={12} />}{walkthroughPlaying ? "Pause" : "Play"}
-                        </button>
+                    <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] p-4">
+                        <p className="label-xs mb-2">Privacy boundary</p>
+                        <p className="text-[13px] font-medium">Ollama is the local-first default.</p>
+                        <p className="mt-1 text-[12px] leading-5 text-[var(--muted)]">Model requests go to the engine you choose. Keep Ollama selected for on-device analysis; Gemini is an explicit cloud option.</p>
                       </div>
-                      <div className="aspect-video bg-[linear-gradient(180deg,var(--surface),var(--bg-subtle))] relative">
-                        {demoVideoAvailable ? (
-                          <video src="/demo.mp4" className="absolute inset-0 w-full h-full object-cover" controls={walkthroughPlaying} autoPlay={walkthroughPlaying} muted playsInline />
-                        ) : (
-                          <div className="absolute inset-0 p-4 sm:p-5">
-                            <div className="grid grid-cols-12 gap-3 h-full">
-                              <div className="col-span-3 rounded border border-[var(--border)] bg-[var(--surface)] p-2">
-                                <div className="h-2 w-12 rounded bg-[var(--surface-3)] mb-2" />
-                                {[1,2,3].map(n => <div key={n} className={cn("h-6 rounded mb-1.5", n===1?"bg-[var(--accent-soft)] border border-[rgba(56,189,248,0.2)]":"bg-[var(--surface-2)] border border-[var(--border)]")} />)}
-                              </div>
-                              <div className="col-span-9 rounded border border-[var(--border)] bg-[var(--surface)] p-3 overflow-hidden">
-                                <div className="flex items-center justify-between mb-3">
-                                  <div className="h-2.5 w-28 rounded bg-[var(--surface-3)]" />
-                                  <div className="h-5 w-16 rounded bg-[var(--accent-soft)] border border-[rgba(56,189,248,0.2)]" />
-                                </div>
-                                <div className="grid grid-cols-4 gap-2 mb-3">
-                                  {["Rows","Health","Metric","Alerts"].map((k,i)=>(
-                                    <div key={k} className="rounded border border-[var(--border)] bg-[var(--bg-subtle)] p-2">
-                                      <div className="text-[9px] text-[var(--muted)] uppercase tracking-[0.04em]">{k}</div>
-                                      <motion.div className="mt-2 text-[14px] font-mono-num text-[var(--text)]" animate={walkthroughPlaying?{opacity:[0.35,1,1,0.35], y:[4,0,0,4]}:{opacity:1,y:0}} transition={{duration:2.4, repeat: walkthroughPlaying?Infinity:0, delay:i*0.15}}>{["1,204","98.4%",".2K","3"][i]}</motion.div>
-                                    </div>
-                                  ))}
-                                </div>
-                                <div className="h-24 rounded border border-[var(--border)] bg-[var(--bg-subtle)] p-2 flex items-end gap-1.5">
-                                  {[30,45,38,62,55,78,66,84].map((h,i)=>(
-                                    <motion.div key={i} className="flex-1 rounded-sm bg-[var(--accent)]/70" initial={{height:8}} animate={{height: walkthroughPlaying ? [8, `${h}%`, `${Math.max(20,h-10)}%`] : `${h*0.7}%`}} transition={{duration:1.8, repeat: walkthroughPlaying?Infinity:0, delay:i*0.06}} />
-                                  ))}
-                                </div>
-                                <motion.div className="mt-3 rounded border border-[var(--border)] bg-[var(--bg-subtle)] p-2 text-[10px] text-[var(--muted)] font-mono-num"
-                                  animate={walkthroughPlaying?{opacity:[0.4,1,1,0.4]}:{opacity:1}} transition={{duration:2.8, repeat: walkthroughPlaying?Infinity:0}}>
-                                  {walkthroughPlaying ? "Cleaning 12 columns · 3 anomalies flagged · brief ready" : "Run a sample dataset to see the real pipeline."}
-                                </motion.div>
-                              </div>
-                            </div>
-                          </div>
-                        )}
+                      <div className="rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] p-4">
+                        <p className="label-xs mb-2">Try the workflow</p>
+                        <p className="text-[13px] font-medium">No API or customer file needed.</p>
+                        <p className="mt-1 text-[12px] leading-5 text-[var(--muted)]">The synthetic demo previews schema review, script approval, charts, and report export without running Python.</p>
+                        <button onClick={loadDemoDataset} className="mt-3 inline-flex h-8 items-center gap-2 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] px-3 text-[12px] font-medium hover:border-[var(--accent)] hover:text-[var(--accent)]"><Database size={13} />Load synthetic demo</button>
                       </div>
                     </div>
                   </div>
@@ -1045,8 +1234,8 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                       </div>
                       <span className="text-[11px] font-mono-num text-[var(--muted)]">{charts[0]?.points.length || 0} pts</span>
                     </div>
-                    <div className="h-[340px]">
-                      {charts[0]?.points?.length ? (
+<div id="analysis-chart" className="h-[340px]">
+                    {charts[0]?.points?.length ? (
                         <ResponsiveContainer width="100%" height="100%">
                           <AreaChart data={charts[0].points} margin={{ left: 4, right: 8, top: 8, bottom: 0 }}>
                             <defs>
@@ -1063,7 +1252,7 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                           </AreaChart>
                         </ResponsiveContainer>
                       ) : (
-                        <div className="h-full rounded-md border border-dashed border-[var(--border)] flex items-center justify-center text-[12px] text-[var(--muted)]">Run the pipeline to render charts.</div>
+                        <div className="h-full rounded-md border border-dashed border-[var(--border)] flex items-center justify-center text-[12px] text-[var(--muted)]">Charts appear after you approve and run an analysis.</div>
                       )}
                     </div>
                   </div>
@@ -1085,7 +1274,7 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                             <YAxis type="category" dataKey="label" tick={{ fill: "var(--muted-2)", fontSize: 11 }} axisLine={false} tickLine={false} width={96} />
                             <Tooltip content={<TooltipBox />} cursor={{ fill: "var(--grid)" }} />
                             <Bar dataKey="value" name="value" radius={[0, 4, 4, 0]} maxBarSize={28}>
-                              {charts[1].points.map((_, i) => <Cell key={i} fill={i === 0 ? "var(--accent)" : `rgba(56,189,248,${0.55 - i * 0.04})`} />)}
+                              {charts[1].points.map((_, i) => <Cell key={i} fill={i === 0 ? "var(--accent)" : `rgba(16,185,129,${0.55 - i * 0.04})`} />)}
                             </Bar>
                           </BarChart>
                         </ResponsiveContainer>
@@ -1124,7 +1313,7 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                       <div className="flex items-center gap-2">
                         <button onClick={() => { void navigator.clipboard.writeText(analysis.executed_script || ""); setCopiedScriptKey("exec"); setTimeout(()=>setCopiedScriptKey(null),1200); }}
                           className="h-7 px-2 rounded border border-white/10 text-[11px] text-slate-300 hover:text-white hover:bg-white/5 inline-flex items-center gap-1.5"><Copy size={12} />{copiedScriptKey==="exec"?"Copied":"Copy"}</button>
-                        <button onClick={() => { const blob = new Blob([analysis.executed_script || ""], {type:"text/x-python"}); const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download="dataai_executed_cleaning.py"; a.click(); URL.revokeObjectURL(a.href); }}
+                        <button onClick={() => { const blob = new Blob([analysis.executed_script || ""], {type:"text/x-python"}); const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download="rowvault_executed_cleaning.py"; a.click(); URL.revokeObjectURL(a.href); }}
                           className="h-7 px-2 rounded border border-white/10 text-[11px] text-slate-300 hover:text-white hover:bg-white/5 inline-flex items-center gap-1.5"><Download size={12} />Download .py</button>
                       </div>
                     </div>
@@ -1194,7 +1383,7 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                             <span className="text-[var(--text)] text-right leading-4">{String(r.action || r.audit_flag || "updated")}</span>
                           </div>
                         ))}
-                        {!auditEntries.length && <p className="text-[12px] text-[var(--muted)]">Run the pipeline to generate an audit log.</p>}
+                        {!auditEntries.length && <p className="text-[12px] text-[var(--muted)]">Approve a cleaning plan to create a row-by-row audit trail.</p>}
                       </div>
                     </div>
                   </div>
@@ -1253,7 +1442,7 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                         </tr>
                       </thead>
                       <tbody>
-                        {(anomalies.length ? anomalies : [{ type: "status", message: analysis ? "No anomalies flagged by the current rules." : "Run the pipeline to detect anomalies." }]).slice(0, 20).map((a, i) => {
+                        {(anomalies.length ? anomalies : [{ type: "status", message: analysis ? "No anomalies flagged by the current rules." : "Load a dataset, review the proposed Python script, and approve an analysis to surface anomalies." }]).slice(0, 20).map((a, i) => {
                           const sev = String(a.severity || a.level || "").toLowerCase();
                           const tone = sev === "high" || sev === "critical" ? "bad" : sev === "medium" ? "warn" : "neutral";
                           return (
@@ -1336,7 +1525,7 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                             </tr>
                           );
                         }) : (
-                          <tr><td colSpan={Math.max(2, columns.length + 1)} className="py-10 text-center text-[13px] text-[var(--muted)]">{rows.length ? "No rows match the current filter." : "No data loaded."}</td></tr>
+                          <tr><td colSpan={Math.max(2, columns.length + 1)} className="py-10 text-center text-[13px] text-[var(--muted)]">{rows.length ? "No rows match this filter. Try a broader search." : "No preview yet. Load a dataset to inspect its rows and columns."}</td></tr>
                         )}
                       </tbody>
                     </table>
@@ -1353,20 +1542,25 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
             </main>
 
             <aside className="w-full xl:w-[400px] shrink-0 border-t xl:border-t-0 xl:border-l border-[var(--border)] bg-[var(--bg-subtle)] xl:sticky xl:top-14 xl:h-[calc(100vh-3.5rem)] flex flex-col min-h-[420px] xl:min-h-0">
-              <div className="h-12 px-4 border-b border-[var(--border)] flex items-center justify-between gap-3 shrink-0">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="text-[13px] font-medium">Analyst</span>
-                  <span className="text-[11px] text-[var(--muted)] truncate">grounded in {analysis ? "cleaned output" : "loaded dataset"}</span>
+              <div className="min-h-12 px-3 py-2 border-b border-[var(--border)] flex items-center justify-between gap-3 shrink-0">
+                <div role="tablist" aria-label="Workspace panels" className="flex items-center gap-1">
+                  <button role="tab" aria-selected={rightPanel === "inspector"} onClick={() => setRightPanel("inspector")} className={cn("h-8 rounded-md px-2.5 text-[11px] font-medium transition-colors", rightPanel === "inspector" ? "bg-[var(--surface-2)] text-[var(--text)]" : "text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--text)]")}>Inspector</button>
+                  <button role="tab" aria-selected={rightPanel === "analyst"} onClick={() => setRightPanel("analyst")} className={cn("h-8 rounded-md px-2.5 text-[11px] font-medium transition-colors", rightPanel === "analyst" ? "bg-[var(--surface-2)] text-[var(--text)]" : "text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--text)]")}>Analyst</button>
                 </div>
-                <button onClick={() => void copySummary()} className="h-7 px-2 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[11px] text-[var(--muted)] hover:text-[var(--text)] inline-flex items-center gap-1.5">
-                  {copied ? <Check size={12} /> : <Copy size={12} />}{copied ? "Copied" : "Copy last"}
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="hidden sm:inline text-[10px] text-[var(--muted)]">{isDemoMode ? "Synthetic data" : backendOk ? "Local API" : "API offline"}</span>
+                  {rightPanel === "analyst" && <button onClick={() => void copySummary()} aria-label="Copy latest analyst response" className="h-7 px-2 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[11px] text-[var(--muted)] hover:text-[var(--text)] inline-flex items-center gap-1.5">
+                    {copied ? <Check size={12} /> : <Copy size={12} />}{copied ? "Copied" : "Copy last"}
+                  </button>}
+                </div>
               </div>
 
-              <div className="flex-1 min-h-0 overflow-y-auto scroll-thin p-4 space-y-4">
+              {rightPanel === "inspector" ? <WorkspaceInspector tab={inspectorTab} onTabChange={setInspectorTab} dataset={selected} rows={rows} columns={columns} analysis={analysis} kpis={kpis} chartPoints={charts[0]?.points || []} isDemoMode={isDemoMode} backendOk={backendOk} reportMarkdown={reportMarkdown} onLoadDemo={loadDemoDataset} onStartAnalysis={() => { if (inspectPlan) { setShowPlanScript(true); setPlanScriptViewed(true); document.getElementById("script-review")?.scrollIntoView({ behavior: "smooth", block: "center" }); } else { void runInspect(); } }} onPreviewReport={() => setExportPreviewOpen(true)} onExportReport={() => void saveBriefToObsidian()} onDownloadCsv={downloadCsv} onDownloadPng={downloadChartPng} /> : (
+              <>
+              <div className="flex-1 min-h-0 overflow-y-auto scroll-thin p-4 flex flex-col gap-4">
                 <div className="flex flex-wrap gap-1.5">
                   {PROMPTS.map((pmt) => (
-                    <button key={pmt} onClick={() => void sendChat(pmt)}
+                    <button key={pmt} onClick={() => void sendChat(pmt)} disabled={!selected || chatBusy || voiceBusy}
                       className="text-[12px] px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--text)] hover:border-[var(--border-strong)] transition-colors text-left leading-4">
                       {pmt}
                     </button>
@@ -1393,10 +1587,10 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                                             {m.role === "assistant" && m.id !== "m0" && (
                         <div className="mt-2 space-y-2">
                           <div className="flex items-center gap-2 flex-wrap">
-                            <button onClick={() => void saveMessageToObsidian(m)} disabled={obsidianBusyId === m.id}
+                            <button onClick={() => void saveMessageToObsidian(m)} disabled={obsidianBusyId === m.id || (!isDemoMode && backendOk !== true)}
                               className="h-7 px-2 inline-flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface)] text-[11px] text-[var(--muted)] hover:text-[var(--text)] hover:border-[var(--border-strong)] disabled:opacity-50 transition-colors">
                               {obsidianBusyId === m.id ? <Loader2 size={12} className="animate-spin" /> : <BookmarkPlus size={12} />}
-                              Send to Obsidian
+                              {isDemoMode ? "Download .md" : "Send to Obsidian"}
                             </button>
                             {m.executedScript && (
                               <button onClick={() => setExpandedScriptId((v) => v === m.id ? null : m.id)}
@@ -1406,22 +1600,20 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                             )}
                             {m.obsidianPath && (
                               <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--positive)] bg-[var(--positive-soft)] border border-[rgba(16,185,129,0.18)] px-2 py-1 rounded-md font-mono-num">
-                                <Check size={11} />Saved to Obsidian
+                                <Check size={11} />{isDemoMode ? "Downloaded as Markdown" : "Saved to Obsidian"}
                               </span>
                             )}
                           </div>
                           {expandedScriptId === m.id && m.executedScript && (
-                            <div className="rounded-md border border-[var(--border)] bg-[#0B1220] overflow-hidden">
-                              <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-white/10">
-                                <span className="text-[10px] font-mono uppercase tracking-[0.06em] text-slate-400">executed_analysis.py</span>
+                            <div className="overflow-hidden rounded-md border border-[var(--border)] bg-[var(--bg-subtle)]">
+                              <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] px-3 py-2">
+                                <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--muted)]">approved_analysis.py · executed</span>
                                 <div className="flex items-center gap-2">
-                                  <button onClick={() => { void navigator.clipboard.writeText(m.executedScript || ""); setCopiedScriptKey(m.id); setTimeout(()=>setCopiedScriptKey(null),1200); }}
-                                    className="h-7 px-2 rounded border border-white/10 text-[11px] text-slate-300 hover:text-white hover:bg-white/5 inline-flex items-center gap-1.5"><Copy size={12} />{copiedScriptKey===m.id?"Copied":"Copy"}</button>
-                                  <button onClick={() => { const blob = new Blob([m.executedScript || ""], {type:"text/x-python"}); const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download="dataai_executed_script.py"; a.click(); URL.revokeObjectURL(a.href); }}
-                                    className="h-7 px-2 rounded border border-white/10 text-[11px] text-slate-300 hover:text-white hover:bg-white/5 inline-flex items-center gap-1.5"><Download size={12} />Download .py</button>
+                                  <button onClick={() => { void navigator.clipboard.writeText(m.executedScript || ""); setCopiedScriptKey(m.id); window.setTimeout(() => setCopiedScriptKey(null), 1200); }} className="inline-flex h-7 items-center gap-1.5 rounded border border-[var(--border)] px-2 text-[11px] text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"><Copy size={12} />{copiedScriptKey === m.id ? "Copied" : "Copy"}</button>
+                                  <button onClick={() => downloadFile("rowvault-approved-script.py", m.executedScript || "", "text/x-python;charset=utf-8")} className="inline-flex h-7 items-center gap-1.5 rounded border border-[var(--border)] px-2 text-[11px] text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"><Download size={12} />Download</button>
                                 </div>
                               </div>
-                              <pre className="p-3 overflow-x-auto text-[11px] leading-5 font-mono text-slate-200"><code>{m.executedScript}</code></pre>
+                              <PythonCodePreview code={m.executedScript} />
                             </div>
                           )}
                         </div>
@@ -1467,9 +1659,9 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                   <textarea
                     value={chatInput}
                     onChange={(e) => setChatInput(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void sendChat(chatInput); } }}
+                    onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void sendChat(chatInput); } }}
                     rows={3}
-                    placeholder="Ask about trends, outliers, or cleaning..."
+                    placeholder={selected ? "Ask RowVault to explain a trend, anomaly, or cleaning decision..." : "Load a dataset to start an analysis..."}
                     className="w-full resize-none bg-transparent px-3 pt-2.5 pb-2 text-[13px] leading-5 outline-none focus:outline-none focus:ring-0 placeholder:text-[var(--muted-2)]"
                   />
                   <div className="flex items-center justify-between px-2 pb-2">
@@ -1484,18 +1676,31 @@ Rows preserved: ${analysis.cleaning.rows_after}/${analysis.cleaning.rows_before}
                       </button>
                       <span className="text-[10px] text-[var(--muted-2)] hidden sm:inline">Enter to send · Mic for voice</span>
                     </div>
-                    <button onClick={() => void sendChat(chatInput)} disabled={!chatInput.trim() || chatBusy || isRecording || voiceBusy}
+                    <button onClick={() => void sendChat(chatInput)} disabled={!chatInput.trim() || !selected || chatBusy || isRecording || voiceBusy}
                       className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-md bg-[#18181b] text-white dark:bg-[#f4f4f5] dark:text-[#09090b] text-[11px] font-medium hover:opacity-90 disabled:bg-[var(--surface-3)] disabled:text-[var(--muted-2)] disabled:border disabled:border-[var(--border)] disabled:opacity-100 disabled:cursor-not-allowed transition-colors">
                       Send
                     </button>
                   </div>
                 </div>
-                <p className="mt-2 text-[10px] text-[var(--muted-2)] leading-4">Responses are generated from the active dataset. Verify numbers before sharing.</p>
+                <p className="mt-2 text-[10px] text-[var(--muted-2)] leading-4">Chat uses structured, non-executable queries. Review and approve a cleaning plan before transformations are applied. Verify numbers before sharing.</p>
               </div>
+              </>
+              )}
             </aside>
           </div>
         </div>
       </div>
+      <RowVaultIntro open={introVisible} onSkip={dismissIntro} />
+      <CommandPalette open={commandOpen} actions={paletteActions} onClose={() => setCommandOpen(false)} />
+      <MarkdownReportDialog
+        open={exportPreviewOpen}
+        title={`RowVault report — ${selected?.file_name || "dataset"}`}
+        markdown={reportMarkdown}
+        exportLabel={isDemoMode || backendOk !== true ? "Download Markdown" : "Save to Obsidian"}
+        exportDisabled={!analysis}
+        onClose={() => setExportPreviewOpen(false)}
+        onExport={() => { void saveBriefToObsidian().finally(() => setExportPreviewOpen(false)); }}
+      />
     </div>
   );
 }

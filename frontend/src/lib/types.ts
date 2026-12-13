@@ -72,6 +72,13 @@ export type AnalyzeResponse = {
   skipped_cleaning?: boolean;
 };
 
+export type AnalyzeRequest = {
+  file_path: string;
+  selected_issue_ids: string[];
+  approval_confirmed: true;
+  skip_cleaning?: boolean;
+};
+
 export type ChatMessage = { id: string; role: "user" | "assistant"; content: string; meta?: string };
 
 

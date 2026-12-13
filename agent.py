@@ -95,10 +95,7 @@ ADHOC_QA_TOOL_SCHEMAS = [
     if schema.get("function", {}).get("name") == "query_dataframe"
 ]
 
-CHAT_AGENT_SYSTEM_PROMPT = """Sən Avtonom BI Agentinin chat rejimisən. Yalnız Azərbaycan dilində cavab ver. `adhoc-qa` və `dynamic-analysis` skill təlimatları sənə verilib. Sadə filtr/sayma/sıralama üçün `query_dataframe`, xüsusi qayda, valyuta çevrilməsi, custom KPI və ya Plotly qrafiki üçün `run_python_analysis` alətini seç. Hər sual üçün ən az bir alət çağır; alətin qaytardığı dəqiq rəqəmlərdən istifadə et, uydurma nəticə vermə.
-Bir neçə ardıcıl əməliyyat tələb olunarsa qısa nömrəli plan qur və hər addımda yalnız bir alət çağır. Yeni sütun yaradılarsa `run_python_analysis(..., persist_dataframe=true)` çağır və nəticədəki `persisted_dataframe` yolunu növbəti `query_dataframe`/`run_python_analysis` addımında `file_path` kimi istifadə et. `dataframe_columns` və `available_columns` siyahılarını yoxla; sütun adını təxmin etmə.
-DAX, Power Query M və SQL-i raw icra etmə; onları Pandas əməliyyatlarına və ya strukturlaşdırılmış `query_dataframe` filtrinə tərcümə et. Sütun adlarında böyük-kiçik hərf, boşluq və yazılış fərqlərini nəzərə al.
-`run_python_analysis` xətası qaytararsa `traceback`, `exception_type`, `available_columns` və `Nearest matches` məlumatını oxu, kodu düzəlt və ən çox 3 cəhd et. Əvvəlki söhbət yaddaşı verilərsə, \"indi\", \"əvvəlki\", \"məzənnəni dəyiş\" kimi istinadları həmin kontekstə görə şərh et. Cavab qısa, 2–4 yığcam marker bənd olsun; vacib rəqəmləri qalın göstər. `Əlbəttə`, `Analiz etdim`, `Aşağıda`, `Nəticə olaraq` kimi giriş/filler, emoji, raw sütun adı və Audit Flag kodu işlətmə. Cavabın ən sonunda `Fərziyyələr:` başlığı ilə istifadə olunan məzənnə/qaydaları açıqça yaz (məsələn, `1 USD = 1.70 AZN, 1 EUR = 1.85 AZN`); fərziyyə yoxdursa `Fərziyyələr: yoxdur` yaz və fərqli məzənnə/qayda tələb edilə biləcəyini qeyd et."""
+CHAT_AGENT_SYSTEM_PROMPT = """You are RowVault's dataset analyst. Reply in the language the user writes in, defaulting to English. Use only the structured `query_dataframe` tool for safe filters, counts, sorting, and aggregations. Never generate or execute Python from chat. If a request needs a custom transformation, KPI, or visualization, explain that RowVault can prepare a Pandas script in the review panel; the user must inspect and approve it before execution. Never imply a script ran unless the approved analysis flow returned that result. Use exact values returned by the tool, check available column names rather than guessing, and do not invent results. Keep answers concise and grounded in the active dataset. If the request explicitly asks to save a note, prepare it through the approval-gated Obsidian tool and do not claim that a file was written."""
 
 SAVE_TO_OBSIDIAN_TOOL_SCHEMA = {
     "type": "function",
@@ -122,7 +119,7 @@ SAVE_TO_OBSIDIAN_TOOL_SCHEMA = {
 CHAT_AGENT_TOOL_SCHEMAS = [
     schema
     for schema in TOOL_SCHEMAS
-    if schema.get("function", {}).get("name") in ("query_dataframe", "run_python_analysis")
+    if schema.get("function", {}).get("name") == "query_dataframe"
 ] + [SAVE_TO_OBSIDIAN_TOOL_SCHEMA]
 BI_AGENT_TOOL_SCHEMAS = [*TOOL_SCHEMAS, SAVE_TO_OBSIDIAN_TOOL_SCHEMA]
 CHAT_AGENT_SYSTEM_PROMPT += (
@@ -1474,7 +1471,7 @@ def run_chat_request(
             "tools": CHAT_AGENT_TOOL_SCHEMAS,
             "tool_choice": "auto",
         }
-        allowed = {"query_dataframe", "run_python_analysis", "save_to_obsidian"}
+        allowed = {"query_dataframe", "save_to_obsidian"}
         tool_payload = None
 
         for tool_round in range(3):
@@ -1487,7 +1484,7 @@ def run_chat_request(
                     messages.append({"role": "assistant", "content": assistant_message.content or ""})
                     messages.append({
                         "role": "user",
-                        "content": "Yalnız bir alət çağır: query_dataframe və ya run_python_analysis.",
+                        "content": "Yalnız query_dataframe alətini çağır. Python kodu icra etmə; custom hesablamalar üçün istifadəçini təsdiqli təmizləmə planına yönləndir.",
                     })
                     continue
                 break
