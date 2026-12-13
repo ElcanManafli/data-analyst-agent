@@ -9,7 +9,6 @@
 **RowVault** is a local-first Business Intelligence (BI) AI agent designed to audit messy CSV and Excel datasets, standardize inconsistent formats without dropping source rows, calculate KPIs, detect statistical anomalies, and generate interactive charts and executive reports.
 
 <!-- Replace the placeholder below with your actual app screenshot or demo GIF -->
-> **Preview:** *Add a screenshot or short GIF of the RowVault workspace here (`![RowVault Workspace](./docs/preview.png)`)*
 
 ---
 
