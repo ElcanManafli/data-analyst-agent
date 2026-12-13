@@ -37,7 +37,7 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
-  chat: (payload: { message: string; file_path?: string | null; history: { role: string; content: string }[]; provider_mode?: string }) =>
+  chat: (payload: { message: string; file_path?: string | null; history: { role: string; content: string }[]; provider_mode?: string; custom_provider?: string; api_key?: string }) =>
     request<{ status: string; answer: string; payload: unknown; trace: unknown[]; executed_script?: string | null }>("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -49,13 +49,16 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
-  voiceCommand: async (payload: { audio: Blob; file_path?: string | null; dataset_id?: string | null; history: { role: string; content: string }[]; save_to_obsidian?: boolean; provider_mode?: string }) => {
+  voiceCommand: async (payload: { audio: Blob; file_path?: string | null; dataset_id?: string | null; history: { role: string; content: string }[]; save_to_obsidian?: boolean; provider_mode?: string; custom_provider?: string; api_key?: string }) => {
     const form = new FormData();
     form.append("audio", payload.audio, "voice-command.webm");
     if (payload.file_path) form.append("file_path", payload.file_path);
     if (payload.dataset_id) form.append("dataset_id", payload.dataset_id);
     form.append("history", JSON.stringify(payload.history || []));
     form.append("save_to_obsidian", payload.save_to_obsidian ? "true" : "false");
+    if (payload.provider_mode) form.append("provider_mode", payload.provider_mode);
+    if (payload.custom_provider) form.append("custom_provider", payload.custom_provider);
+    if (payload.api_key) form.append("api_key", payload.api_key);
     return request<{ status: string; transcript: string; answer: string; payload: unknown; trace: unknown[]; obsidian_saved?: boolean; obsidian_path?: string | null; obsidian_error?: string | null }>("/api/voice-command", {
       method: "POST",
       body: form,

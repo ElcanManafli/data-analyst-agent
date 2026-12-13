@@ -16,8 +16,8 @@ const mono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "RowVault | Private Data Analyst",
-  description: "A local-first data analyst. Inspect and approve every Python transformation, automate cleaning and visualizations, and export structured reports to Obsidian."
+  title: "RowVault — Local-First Spreadsheet Analyst",
+  description: "Turn messy spreadsheets into executive BI reports. Audit without dropping rows, review every proposed transformation, and choose local Ollama or a cloud model."
 };
 
 export const viewport: Viewport = {
