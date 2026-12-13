@@ -126,9 +126,6 @@ All entries in `.env.example` are empty placeholders. Leave unused integrations 
 
 - By default, the API launcher binds to `127.0.0.1` so the backend is accessible only on your local machine.
 - Before deploying RowVault to a public server, configure HTTPS, authentication, upload size limits, rate limiting, sandboxed execution, and production secret management.
-- `app.py` remains in the repository as a legacy Streamlit entry point and is no longer used by the default Next.js + FastAPI launchers.
-
----
 
 ## Roadmap
 
