@@ -5,7 +5,7 @@ import type { FormEvent } from "react";
 import Link from "next/link";
 import { AnimatePresence, motion, useSpring, useTransform } from "framer-motion";
 import { Area, AreaChart, ResponsiveContainer, Tooltip, XAxis } from "recharts";
-import { ArrowDownToLine, ArrowRight, Check, Copy, FileSpreadsheet, ShieldCheck, X } from "lucide-react";
+import { ArrowDownToLine, ArrowRight, BarChart3, Check, Copy, FileSpreadsheet, Layers3, Send, ShieldCheck, Table2, X } from "lucide-react";
 
 const spring = { type: "spring" as const, stiffness: 280, damping: 28 };
 const ease = [0.22, 1, 0.36, 1] as const;
@@ -151,8 +151,8 @@ function EarlyAccessModal({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <motion.div className="fixed inset-0 z-[110] flex items-end justify-center bg-[var(--text)]/35 p-0 backdrop-blur-sm sm:items-center sm:p-5" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.22, ease }} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <motion.section role="dialog" aria-modal="true" aria-labelledby="access-title" className="max-h-[92dvh] w-full max-w-xl overflow-y-auto rounded-t-lg border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl sm:rounded-lg sm:p-7" initial={{ opacity: 0, y: 16, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 12, scale: 0.98 }} transition={spring}>
+    <motion.div className="fixed inset-0 z-[110] flex items-end justify-center bg-[var(--text)]/35 p-2 backdrop-blur-sm sm:items-center sm:p-5" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.22, ease }} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <motion.section role="dialog" aria-modal="true" aria-labelledby="access-title" className="max-h-[90dvh] w-full max-w-xl overflow-y-auto overscroll-contain rounded-t-lg border border-[var(--border)] bg-[var(--surface)] p-4 shadow-2xl sm:rounded-lg sm:p-7" initial={{ opacity: 0, y: 16, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 12, scale: 0.98 }} transition={spring}>
         <div className="flex items-start justify-between gap-4"><div><p className="font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--muted)]">Early access · quick launch</p><h2 id="access-title" className="mt-2 text-2xl font-semibold tracking-tight">Get RowVault on your machine.</h2><p className="mt-2 text-sm leading-6 text-[var(--muted)]">Join the early-access list, or clone the current build and launch it locally.</p></div><button type="button" onClick={onClose} aria-label="Close early access dialog" className="flex size-10 shrink-0 items-center justify-center rounded-md text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"><X size={18} /></button></div>
 
         <form onSubmit={submitWaitlist} className="mt-6">
@@ -172,8 +172,60 @@ function EarlyAccessModal({ onClose }: { onClose: () => void }) {
   );
 }
 
+function SectionHeading({ eyebrow, title, description }: { eyebrow: string; title: string; description: string }) {
+  return <div className="mb-10 max-w-2xl sm:mb-12"><p className="font-mono text-[10px] uppercase tracking-[0.16em] text-[var(--muted)]">{eyebrow}</p><h2 className="mt-3 text-balance text-3xl font-medium tracking-[-0.045em] sm:text-4xl">{title}</h2><p className="mt-3 text-pretty text-sm leading-6 text-[var(--muted)] sm:text-base sm:leading-7">{description}</p></div>;
+}
+
+function ArchitectureFlow() {
+  const [provider, setProvider] = useState<"local" | "cloud">("local");
+  const inputs = ["CSV", "Excel (.xlsx)", "JSON"];
+  const outputs = ["Cleaned Data", "Obsidian (.md)", "Charts & KPIs", "Audit JSON"];
+  return (
+    <motion.section aria-labelledby="architecture-title" className="mx-auto max-w-7xl border-t border-[var(--border)] px-4 py-16 sm:px-6 sm:py-20 lg:px-8" initial={{ opacity: 0, y: 20 }} whileInView={{ opacity: 1, y: 0 }} viewport={{ once: true, margin: "-80px" }} transition={{ duration: 0.65, ease }}>
+      <SectionHeading eyebrow="Under the hood" title="A clear path from raw files to reliable decisions." description="Your data flows through one auditable engine. Choose local inference or bring your own cloud provider—your source files remain untouched either way." />
+      <div className="relative grid items-center gap-5 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-6 md:grid-cols-[1fr_1.25fr_1fr] md:gap-8 md:p-8">
+        <div className="flow-rail flow-rail-input" aria-hidden="true" />
+        <div className="relative z-10 flex flex-col gap-2.5"><p className="mb-1 font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--muted-2)]">Inputs</p>{inputs.map((item, index) => <motion.div key={item} className="flex min-h-11 items-center gap-3 rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 text-sm" initial={{ opacity: 0, x: -10 }} whileInView={{ opacity: 1, x: 0 }} viewport={{ once: true, margin: "-80px" }} transition={{ delay: index * 0.08, duration: 0.45, ease }}><span className="size-1.5 rounded-full bg-[var(--text)]" />{item}</motion.div>)}</div>
+        <div className="relative z-10 rounded-md border border-[var(--border-strong)] bg-[var(--bg-subtle)] p-4 sm:p-5"><div className="flex items-center gap-3"><span className="flex size-9 items-center justify-center rounded-md border border-[var(--border)] bg-[var(--surface)]"><Layers3 size={17} /></span><div><h3 id="architecture-title" className="text-sm font-semibold">RowVault Engine</h3><p className="mt-1 font-mono text-[10px] text-[var(--muted)]">Non-Destructive Audit · Python/Pandas</p></div></div><div className="mt-5 flex rounded-md border border-[var(--border)] bg-[var(--surface)] p-1" role="group" aria-label="Choose AI provider"><button type="button" onClick={() => setProvider("local")} aria-pressed={provider === "local"} className={`min-h-9 flex-1 rounded px-2 text-xs transition-colors ${provider === "local" ? "bg-[var(--primary)] font-medium text-on-primary" : "text-[var(--muted)] hover:text-[var(--text)]"}`}>Ollama · Offline</button><button type="button" onClick={() => setProvider("cloud")} aria-pressed={provider === "cloud"} className={`min-h-9 flex-1 rounded px-2 text-xs transition-colors ${provider === "cloud" ? "bg-[var(--primary)] font-medium text-on-primary" : "text-[var(--muted)] hover:text-[var(--text)]"}`}>Gemini / OpenRouter</button></div><p className="mt-3 flex items-center gap-2 font-mono text-[10px] text-[var(--muted)]"><span className="size-1.5 rounded-full bg-[var(--verified)]" />{provider === "local" ? "100% offline · zero external calls" : "Cloud only when you choose"}</p></div>
+        <div className="relative z-10 flex flex-col gap-2.5"><p className="mb-1 font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--muted-2)]">Outputs</p>{outputs.map((item, index) => <motion.div key={item} className="flex min-h-10 items-center gap-3 rounded-md border border-[var(--border)] bg-[var(--bg)] px-3 text-sm" initial={{ opacity: 0, x: 10 }} whileInView={{ opacity: 1, x: 0 }} viewport={{ once: true, margin: "-80px" }} transition={{ delay: index * 0.07, duration: 0.45, ease }}><Check size={14} className="text-[var(--muted)]" />{item}</motion.div>)}</div>
+      </div>
+    </motion.section>
+  );
+}
+
+function Capabilities() {
+  const [privateMode, setPrivateMode] = useState(true);
+  const integrations = [{ label: "Excel", icon: FileSpreadsheet }, { label: "Google Sheets", icon: Table2 }, { label: "Obsidian Vault", icon: Layers3 }, { label: "Telegram Bot", icon: Send }];
+  return (
+    <motion.section aria-labelledby="capabilities-title" className="mx-auto max-w-7xl border-t border-[var(--border)] px-4 py-16 sm:px-6 sm:py-20 lg:px-8" initial={{ opacity: 0, y: 20 }} whileInView={{ opacity: 1, y: 0 }} viewport={{ once: true, margin: "-80px" }} transition={{ duration: 0.65, ease }}>
+      <SectionHeading eyebrow="Made for real-world data" title="The details that make analysis trustworthy." description="Practical controls for teams who need clean numbers, useful reports, and confidence in every transformation." />
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-12">
+        <motion.article className="group rounded-lg border border-[var(--border)] bg-[var(--surface)] p-5 transition-colors hover:border-[var(--border-strong)] sm:p-6 md:col-span-7" whileHover={{ y: -2 }} transition={spring}><p className="font-mono text-[10px] uppercase tracking-[0.13em] text-[var(--muted-2)]">Audit, never overwrite</p><h3 className="mt-2 text-lg font-medium tracking-tight">Non-destructive by design</h3><p className="mt-1 text-sm leading-6 text-[var(--muted)]">Every normalization is traceable. Original rows stay available for review.</p><div className="mt-6 grid grid-cols-[1fr_auto_1fr] items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] p-3 sm:gap-4 sm:p-4"><div><span className="font-mono text-[10px] text-[var(--muted-2)]">BEFORE</span><p className="mt-1 font-mono text-xs text-[var(--muted)] line-through decoration-[var(--border-strong)] sm:text-sm">23-01-26</p></div><ArrowRight size={15} className="text-[var(--muted-2)]" /><div><span className="font-mono text-[10px] text-[var(--muted-2)]">STANDARDIZED</span><p className="mt-1 translate-x-0 font-mono text-xs font-medium text-[var(--muted)] transition-all duration-300 group-hover:translate-x-1 group-hover:text-[var(--text)] sm:text-sm">2026-01-23</p></div></div><div className="mt-3 flex items-center gap-2 font-mono text-[10px] text-[var(--muted)]"><Check size={13} />0 rows dropped</div></motion.article>
+        <motion.article className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-5 transition-colors hover:border-[var(--border-strong)] sm:p-6 md:col-span-5" whileHover={{ y: -2 }} transition={spring}><p className="font-mono text-[10px] uppercase tracking-[0.13em] text-[var(--muted-2)]">Decision-ready output</p><h3 className="mt-2 text-lg font-medium tracking-tight">For business & data analysts</h3><p className="mt-1 text-sm leading-6 text-[var(--muted)]">A quick read for leadership. The underlying detail for your workflow.</p><div className="mt-5 grid grid-cols-2 gap-2"><div className="rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] p-3"><p className="font-mono text-[9px] uppercase text-[var(--muted-2)]">Net revenue</p><p className="mt-2 text-lg font-medium">$48.2k</p><p className="mt-1 flex items-center gap-1 text-[10px] text-[var(--muted)]"><BarChart3 size={12} />+12.8% this month</p></div><div className="overflow-hidden rounded-md border border-[var(--border)] bg-[var(--code-surface)] p-3 font-mono text-[9px] leading-4 text-[var(--code-text)]"><p className="mb-1 text-[var(--muted)]">raw.json</p><p>{'{ "rows": 1204,'}<br />{'  "dropped": 0 }'}</p></div></div></motion.article>
+        <motion.article className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-5 transition-colors hover:border-[var(--border-strong)] sm:p-6 md:col-span-5" whileHover={{ y: -2 }} transition={spring}><p className="font-mono text-[10px] uppercase tracking-[0.13em] text-[var(--muted-2)]">Your data, your rules</p><h3 className="mt-2 text-lg font-medium tracking-tight">Local-first privacy</h3><p className="mt-1 text-sm leading-6 text-[var(--muted)]">Run on-device or explicitly opt into a cloud provider.</p><div className="mt-5 rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] p-3"><div className="flex flex-wrap items-center justify-between gap-2"><p className="font-mono text-[10px]">{privateMode ? "Ollama · llama3.1:8b · Offline" : "Cloud BYOK · Gemini / OpenRouter"}</p><button type="button" role="switch" aria-checked={privateMode} aria-label="Toggle local or cloud AI" onClick={() => setPrivateMode((value) => !value)} className={`relative h-6 w-11 rounded-full border border-[var(--border-strong)] transition-colors ${privateMode ? "bg-[var(--primary)]" : "bg-[var(--surface)]"}`}><span className={`absolute top-0.5 size-4 rounded-full transition-all ${privateMode ? "left-0.5 bg-[var(--primary-foreground)]" : "left-5 bg-[var(--text)]"}`} /></button></div><p className="mt-3 flex items-center gap-2 font-mono text-[10px] text-[var(--muted)]"><span className="size-1.5 rounded-full bg-[var(--verified)]" />{privateMode ? "Zero external network calls" : "Provider receives only what you send"}</p></div></motion.article>
+        <motion.article className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-5 transition-colors hover:border-[var(--border-strong)] sm:p-6 md:col-span-7" whileHover={{ y: -2 }} transition={spring}><p className="font-mono text-[10px] uppercase tracking-[0.13em] text-[var(--muted-2)]">Fits your workflow</p><h3 className="mt-2 text-lg font-medium tracking-tight">Native ecosystem integrations</h3><p className="mt-1 text-sm leading-6 text-[var(--muted)]">Bring analysis into the tools your team already uses.</p><div className="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-4">{integrations.map(({ label, icon: Icon }) => <div key={label} className="flex min-h-20 flex-col items-start justify-between rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] p-3 transition-transform duration-200 hover:-translate-y-1"><Icon size={17} /><span className="text-xs font-medium">{label}</span></div>)}</div></motion.article>
+      </div>
+    </motion.section>
+  );
+}
+
+function Pricing({ onEarlyAccess }: { onEarlyAccess: () => void }) {
+  const plans = [
+    { name: "Local / Open Source", price: "$0", cadence: "forever", description: "Everything you need to run analysis on your machine.", features: ["Unlimited local Ollama analysis", "BYOK: Gemini / OpenRouter", "Non-destructive cleaning", "CSV, Excel, JSON & Obsidian export"], featured: false },
+    { name: "Pro", price: "$19", cadence: "/ month", description: "A faster path from recurring analysis to executive-ready reports.", features: ["Managed cloud AI credits", "1-click saved BI workflows", "Executive PDF / Excel exports", "Google Sheets & Telegram sync"], featured: true },
+    { name: "Team / Enterprise", price: "Custom", cadence: "", description: "Private deployment and licensing for organizations.", features: ["Multi-seat offline licensing", "Private on-prem deployment", "Dedicated support"], featured: false },
+  ];
+  return (
+    <motion.section aria-labelledby="pricing-title" className="mx-auto max-w-7xl border-t border-[var(--border)] px-4 py-16 sm:px-6 sm:py-20 lg:px-8" initial={{ opacity: 0, y: 20 }} whileInView={{ opacity: 1, y: 0 }} viewport={{ once: true, margin: "-80px" }} transition={{ duration: 0.65, ease }}>
+      <div className="mb-10 flex flex-col justify-between gap-5 sm:mb-12 sm:flex-row sm:items-end"><SectionHeading eyebrow="Simple plans" title="Start local. Scale when you’re ready." description="Core analysis stays in your hands. Upgrade for managed workflows and team deployment." /><p id="pricing-title" className="sr-only">RowVault pricing plans</p></div>
+      <div className="grid grid-cols-1 divide-y divide-[var(--border)] border-y border-[var(--border)] md:grid-cols-3 md:divide-x md:divide-y-0">{plans.map((plan, index) => <motion.article key={plan.name} className={`flex flex-col px-4 py-6 first:pl-0 last:pr-0 sm:px-6 sm:py-8 ${plan.featured ? "md:my-3 md:rounded-md md:border md:border-[var(--border-strong)] md:bg-[var(--bg-subtle)]" : ""}`} initial={{ opacity: 0, y: 12 }} whileInView={{ opacity: 1, y: 0 }} viewport={{ once: true, margin: "-80px" }} transition={{ delay: index * 0.09, duration: 0.5, ease }}><div className="flex items-center justify-between gap-3"><h3 className="text-sm font-semibold">{plan.name}</h3>{plan.featured && <span className="font-mono text-[9px] uppercase tracking-[0.12em] text-[var(--muted)]">Most flexible</span>}</div><p className="mt-3 min-h-10 text-sm leading-5 text-[var(--muted)]">{plan.description}</p><p className="mt-5"><span className="text-3xl font-medium tracking-tight">{plan.price}</span><span className="ml-1 text-xs text-[var(--muted)]">{plan.cadence}</span></p><ul className="mt-6 flex-1 space-y-3">{plan.features.map((feature) => <li key={feature} className="flex items-start gap-2.5 text-xs leading-5 text-[var(--muted)]"><Check size={14} className="mt-0.5 shrink-0 text-[var(--text)]" />{feature}</li>)}</ul><button type="button" onClick={onEarlyAccess} className={`mt-7 inline-flex min-h-11 items-center justify-center gap-2 rounded-md px-4 text-sm font-medium transition-colors ${plan.featured ? "bg-[var(--primary)] text-on-primary hover:opacity-85" : "border border-[var(--border-strong)] hover:bg-[var(--surface-2)]"}`}>{plan.name === "Team / Enterprise" ? "Talk to us" : plan.name === "Pro" ? "Get early access" : "Get started"}<ArrowRight size={14} /></button></motion.article>)}</div>
+      <p className="mt-5 text-center text-[11px] text-[var(--muted-2)]">Prefer to explore first? <Link href="/demo" className="underline underline-offset-4 transition-colors hover:text-[var(--text)]">Open the live demo</Link></p>
+    </motion.section>
+  );
+}
+
 export default function Home() {
-  const [introReady, setIntroReady] = useState(false);
+  const [introReady, setIntroReady] = useState(true);
   const [showIntro, setShowIntro] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const introTimer = useRef<number | null>(null);
@@ -186,13 +238,9 @@ export default function Home() {
       introTimer.current = window.setTimeout(() => setShowIntro(false), 1600);
     };
     const replay = () => beginIntro();
-    const firstVisit = !window.sessionStorage.getItem("rowvault-intro-seen");
-    if (firstVisit || window.location.hash === "#replay-intro") {
-      window.sessionStorage.setItem("rowvault-intro-seen", "1");
+    if (window.location.hash === "#replay-intro") {
       beginIntro();
-      if (window.location.hash === "#replay-intro") window.history.replaceState(null, "", "/");
-    } else {
-      window.setTimeout(() => setIntroReady(true), 0);
+      window.history.replaceState(null, "", "/");
     }
     window.addEventListener("rowvault:replay-intro", replay);
     return () => {
@@ -216,6 +264,9 @@ export default function Home() {
           <div className="mx-auto mt-5 flex max-w-5xl flex-wrap items-center justify-center gap-x-5 gap-y-2 text-[11px] text-[var(--muted)] sm:justify-between sm:text-xs"><span className="inline-flex items-center gap-1.5"><ShieldCheck size={14} />Non-destructive by design</span><span>1,204 sample rows · 4 formats standardized</span><span>Local-first · provider optional</span></div>
         </motion.div>
       </section>
+      <ArchitectureFlow />
+      <Capabilities />
+      <Pricing onEarlyAccess={() => setModalOpen(true)} />
       <AnimatePresence>{showIntro && <IntroOverlay onSkip={() => { if (introTimer.current !== null) window.clearTimeout(introTimer.current); setIntroReady(true); setShowIntro(false); }} />}</AnimatePresence>
       <AnimatePresence>{modalOpen && <EarlyAccessModal onClose={() => setModalOpen(false)} />}</AnimatePresence>
     </main>

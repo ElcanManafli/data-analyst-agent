@@ -91,6 +91,35 @@
   to { --beam-angle: 360deg; }
 }
 
+@keyframes flow-beam {
+  0% { transform: translateX(-180%); opacity: 0; }
+  12%, 82% { opacity: 1; }
+  100% { transform: translateX(650%); opacity: 0; }
+}
+
+.flow-rail {
+  position: absolute;
+  z-index: 0;
+  overflow: hidden;
+  background: var(--border);
+}
+.flow-rail::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  width: 22%;
+  background: linear-gradient(90deg, transparent, var(--text), transparent);
+  animation: flow-beam 3.4s ease-in-out infinite;
+}
+.flow-rail-input { left: 1.75rem; top: 2rem; bottom: 2rem; width: 1px; }
+.flow-rail-input::after { inset-block: auto; inset-inline: 0; width: 100%; height: 28%; background: linear-gradient(180deg, transparent, var(--text), transparent); animation: flow-beam-vertical 3.4s ease-in-out infinite; }
+
+@keyframes flow-beam-vertical {
+  0% { transform: translateY(-180%); opacity: 0; }
+  12%, 82% { opacity: 1; }
+  100% { transform: translateY(550%); opacity: 0; }
+}
+
 .hero-grid,
 .intro-grid {
   background-image: radial-gradient(circle, var(--grid) 0.7px, transparent 0.8px);
@@ -116,8 +145,13 @@
   animation: border-beam 9s linear infinite;
 }
 
+@media (min-width: 768px) {
+  .flow-rail-input { left: 19%; right: 19%; top: 50%; bottom: auto; width: auto; height: 1px; }
+  .flow-rail-input::after { inset: 0 auto 0 0; width: 22%; height: 100%; background: linear-gradient(90deg, transparent, var(--text), transparent); animation: flow-beam 3.4s ease-in-out infinite; }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .audit-window::after { animation: none; }
+  .audit-window::after, .flow-rail::after { animation: none; }
 }
 
 * { box-sizing: border-box; }
