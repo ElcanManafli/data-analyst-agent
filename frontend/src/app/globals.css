@@ -166,7 +166,7 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
-button, input, textarea, select { font: inherit; color: inherit; }
+button, input, textarea, select { font-family: inherit; line-height: inherit; }
 button { cursor: pointer; }
 .font-mono { font-family: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
 .font-serif { font-family: var(--font-instrument-serif), Georgia, serif; }

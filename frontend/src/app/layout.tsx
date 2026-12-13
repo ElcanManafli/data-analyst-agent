@@ -1,7 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono, Instrument_Serif } from "next/font/google";
 import "./globals.css";
-import { SiteFooter, SiteHeader } from "@/components/site-chrome";
+import { SiteLayout } from "@/components/site-layout";
 import { ThemeProvider } from "@/components/theme-provider";
 
 const sans = Geist({
@@ -40,11 +40,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
     <html lang="en" className="bg-background" suppressHydrationWarning>
       <body className={`${sans.variable} ${mono.variable} ${editorial.variable} font-sans antialiased`}>
         <ThemeProvider>
-          <div className="flex min-h-screen flex-col">
-            <SiteHeader />
-            <div className="flex-1">{children}</div>
-            <SiteFooter />
-          </div>
+          <SiteLayout>{children}</SiteLayout>
         </ThemeProvider>
       </body>
     </html>

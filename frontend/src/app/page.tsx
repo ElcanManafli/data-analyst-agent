@@ -5,7 +5,7 @@ import type { FormEvent } from "react";
 import Link from "next/link";
 import { AnimatePresence, motion, useSpring, useTransform } from "framer-motion";
 import { Area, AreaChart, ResponsiveContainer, Tooltip, XAxis } from "recharts";
-import { ArrowDownToLine, ArrowRight, BarChart3, Check, Copy, FileSpreadsheet, Layers3, Send, ShieldCheck, Table2, X } from "lucide-react";
+import { ArrowDownToLine, ArrowRight, BarChart3, Check, FileSpreadsheet, Layers3, Send, ShieldCheck, Table2, X } from "lucide-react";
 
 const spring = { type: "spring" as const, stiffness: 280, damping: 28 };
 const ease = [0.22, 1, 0.36, 1] as const;
@@ -26,11 +26,6 @@ const chartData = [
   { day: "Jan 23", value: 1420 }, { day: "Jan 24", value: 860 }, { day: "Jan 25", value: 1180 },
   { day: "Jan 26", value: 940 },
 ];
-const quickstarts = {
-  windows: "git clone https://github.com/ElcanManafli/data-analyst-agent.git\ncd data-analyst-agent\nstart.bat",
-  mac: "git clone https://github.com/ElcanManafli/data-analyst-agent.git\ncd data-analyst-agent\nchmod +x start.sh && ./start.sh",
-};
-
 type AuditMode = "auto" | "before" | "after" | "json";
 
 function IntroOverlay({ onSkip }: { onSkip: () => void }) {
@@ -116,10 +111,8 @@ function AuditWindow() {
 
 function EarlyAccessModal({ onClose }: { onClose: () => void }) {
   const [email, setEmail] = useState("");
-  const [platform, setPlatform] = useState<"windows" | "mac">("windows");
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
-  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
@@ -144,28 +137,20 @@ function EarlyAccessModal({ onClose }: { onClose: () => void }) {
     }
   }
 
-  async function copyQuickstart() {
-    await navigator.clipboard.writeText(quickstarts[platform]);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
-  }
-
   return (
     <motion.div className="fixed inset-0 z-[110] flex items-end justify-center bg-[var(--text)]/35 p-2 backdrop-blur-sm sm:items-center sm:p-5" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.22, ease }} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <motion.section role="dialog" aria-modal="true" aria-labelledby="access-title" className="max-h-[90dvh] w-full max-w-xl overflow-y-auto overscroll-contain rounded-t-lg border border-[var(--border)] bg-[var(--surface)] p-4 shadow-2xl sm:rounded-lg sm:p-7" initial={{ opacity: 0, y: 16, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 12, scale: 0.98 }} transition={spring}>
-        <div className="flex items-start justify-between gap-4"><div><p className="font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--muted)]">Early access · quick launch</p><h2 id="access-title" className="mt-2 text-2xl font-semibold tracking-tight">Get RowVault on your machine.</h2><p className="mt-2 text-sm leading-6 text-[var(--muted)]">Join the early-access list, or clone the current build and launch it locally.</p></div><button type="button" onClick={onClose} aria-label="Close early access dialog" className="flex size-10 shrink-0 items-center justify-center rounded-md text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"><X size={18} /></button></div>
+      <motion.section role="dialog" aria-modal="true" aria-labelledby="access-title" className="max-h-[90dvh] w-full max-w-xl overflow-y-auto overscroll-contain rounded-t-lg border border-[var(--border)] bg-[var(--surface)] p-4 pb-6 shadow-2xl sm:rounded-lg sm:p-7" initial={{ opacity: 0, y: 16, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 12, scale: 0.98 }} transition={spring}>
+        <div className="flex items-start justify-between gap-4"><div><p className="font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--muted)]">RowVault · Early Access</p><h2 id="access-title" className="mt-2 text-2xl font-semibold tracking-tight">Get early access to RowVault.</h2><p className="mt-2 text-sm leading-6 text-[var(--muted)]">Join the list for product updates and an invitation when access opens.</p></div><button type="button" onClick={onClose} aria-label="Close early access dialog" className="flex size-10 shrink-0 items-center justify-center rounded-md text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--text)]"><X size={18} /></button></div>
 
         <form onSubmit={submitWaitlist} className="mt-6">
           <label htmlFor="waitlist-email" className="mb-2 block text-xs font-medium">Email address</label>
-          <div className="flex flex-col gap-2 sm:flex-row"><input id="waitlist-email" name="email" type="email" autoComplete="email" required maxLength={254} value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@company.com" className="min-h-11 min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-sm outline-none focus:border-[var(--text)]" /><button type="submit" disabled={busy} className="inline-flex min-h-11 items-center justify-center gap-2 rounded-md bg-[var(--primary)] px-4 text-sm font-medium text-on-primary transition-opacity hover:opacity-85 disabled:opacity-60">{busy ? "Saving…" : "Join early access"}<ArrowRight size={15} /></button></div>
+          <div className="flex flex-col gap-2 sm:flex-row"><input id="waitlist-email" name="email" type="email" autoComplete="email" required maxLength={254} value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@company.com" className="min-h-11 min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-sm outline-none focus:border-[var(--text)]" /><button type="submit" disabled={busy} className="inline-flex min-h-11 items-center justify-center gap-2 rounded-md bg-[var(--primary)] px-4 text-sm font-medium text-on-primary transition-opacity hover:opacity-85 disabled:opacity-60">{busy ? "Saving…" : "Join Early Access"}<ArrowRight size={15} /></button></div>
           <label className="absolute -left-[9999px]" aria-hidden="true">Leave this field empty<input name="website" tabIndex={-1} autoComplete="off" /></label>
           <p aria-live="polite" className={`mt-2 min-h-5 text-xs ${status.startsWith("You’re") ? "text-[var(--verified)]" : "text-[var(--muted)]"}`}>{status}</p>
         </form>
 
-        <div className="mt-3 border-t border-[var(--border)] pt-5">
-          <div className="flex items-center justify-between gap-3"><div><h3 className="text-sm font-semibold">Quick launch</h3><p className="mt-1 text-xs text-[var(--muted)]">Requires Python 3.10+ and Node.js 20.9+.</p></div><div className="flex rounded-md border border-[var(--border)] p-0.5" role="group" aria-label="Choose platform"><button type="button" onClick={() => { setPlatform("windows"); setCopied(false); }} aria-pressed={platform === "windows"} className={`min-h-8 rounded px-2.5 text-xs ${platform === "windows" ? "bg-[var(--surface-2)] font-medium text-[var(--text)]" : "text-[var(--muted)]"}`}>Windows</button><button type="button" onClick={() => { setPlatform("mac"); setCopied(false); }} aria-pressed={platform === "mac"} className={`min-h-8 rounded px-2.5 text-xs ${platform === "mac" ? "bg-[var(--surface-2)] font-medium text-[var(--text)]" : "text-[var(--muted)]"}`}>macOS</button></div></div>
-          <div className="relative mt-3"><pre className="overflow-x-auto rounded-md bg-[var(--code-surface)] p-4 pr-14 font-mono text-[11px] leading-5 text-[var(--code-text)]"><code>{quickstarts[platform]}</code></pre><button type="button" onClick={() => void copyQuickstart()} aria-label="Copy quick launch commands" className="absolute right-2 top-2 flex size-9 items-center justify-center rounded border border-[var(--border)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--text)]">{copied ? <Check size={15} /> : <Copy size={15} />}</button></div>
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-3"><a href={`https://raw.githubusercontent.com/ElcanManafli/data-analyst-agent/main/start.${platform === "windows" ? "bat" : "sh"}`} target="_blank" rel="noreferrer" className="inline-flex min-h-10 items-center gap-2 text-xs font-medium text-[var(--muted)] hover:text-[var(--text)]"><ArrowDownToLine size={14} />Download launcher script</a><Link href="/demo" onClick={onClose} className="inline-flex min-h-10 items-center gap-2 rounded-md border border-[var(--border-strong)] px-3 text-xs font-medium hover:bg-[var(--surface-2)]">Try the live demo <ArrowRight size={14} /></Link></div>
+        <div className="mt-3 border-t border-[var(--border)] pt-4">
+          <Link href="/demo" onClick={onClose} className="inline-flex min-h-11 items-center gap-2 text-sm font-medium text-[var(--muted)] transition-colors hover:text-[var(--text)]">Try Live Demo →</Link>
         </div>
       </motion.section>
     </motion.div>
