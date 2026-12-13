@@ -1,4 +1,4 @@
-# Autonomous BI Agent
+# Autonomous BI Agent(RowVault)
 
 A local-first Business Intelligence (BI) agent for auditing messy CSV/Excel datasets, standardizing formats without dropping rows, calculating KPIs, detecting anomalies, and producing charts and executive reports.
 
