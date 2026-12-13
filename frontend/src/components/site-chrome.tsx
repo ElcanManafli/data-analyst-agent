@@ -49,7 +49,7 @@ function DownloadLink({ onNavigate }: { onNavigate?: () => void }) {
       href={downloadUrl}
       onClick={onNavigate}
       aria-label="Download RowVault source archive"
-      className="inline-flex min-h-10 items-center justify-center rounded-md bg-[var(--primary)] px-4 text-sm font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]"
+      className="inline-flex min-h-10 items-center justify-center rounded-md bg-[var(--primary)] px-4 text-sm font-medium text-on-primary transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]"
     >
       Download
     </a>
@@ -138,7 +138,7 @@ export function SiteFooter() {
         <nav aria-label="Footer navigation" className="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
           <a href={repositoryUrl} target="_blank" rel="noreferrer" className="min-h-11 inline-flex items-center text-[var(--muted)] hover:text-[var(--text)]">GitHub</a>
           <Link href="/demo" className="min-h-11 inline-flex items-center text-[var(--muted)] hover:text-[var(--text)]">Live Demo</Link>
-          <Link href="/#replay-intro" className="min-h-11 inline-flex items-center text-[var(--muted)] hover:text-[var(--text)]">Replay Intro</Link>
+          <Link href="/#replay-intro" onClick={(event) => { if (window.location.pathname === "/") { event.preventDefault(); window.dispatchEvent(new Event("rowvault:replay-intro")); } }} className="min-h-11 inline-flex items-center text-[var(--muted)] hover:text-[var(--text)]">Replay Intro</Link>
           <span className="text-[var(--muted-2)]">© 2026 RowVault</span>
         </nav>
       </div>

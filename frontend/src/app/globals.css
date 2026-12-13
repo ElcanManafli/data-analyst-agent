@@ -81,6 +81,45 @@
   --code-text: #e4e4e7;
 }
 
+@property --beam-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@keyframes border-beam {
+  to { --beam-angle: 360deg; }
+}
+
+.hero-grid,
+.intro-grid {
+  background-image: radial-gradient(circle, var(--grid) 0.7px, transparent 0.8px);
+  background-size: 20px 20px;
+}
+
+.hero-grid { opacity: 0.5; }
+.intro-grid { opacity: 0.42; }
+.text-on-primary { color: var(--primary-foreground); }
+
+.audit-window::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  z-index: 2;
+  padding: 1px;
+  border-radius: inherit;
+  background: conic-gradient(from var(--beam-angle), transparent 0deg 300deg, color-mix(in srgb, var(--text) 38%, transparent) 326deg, transparent 350deg);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  animation: border-beam 9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .audit-window::after { animation: none; }
+}
+
 * { box-sizing: border-box; }
 html, body { min-height: 100%; }
 html { background: var(--bg); }
