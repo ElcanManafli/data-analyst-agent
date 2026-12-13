@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -13,7 +14,7 @@ import pandas as pd
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from agent import (
@@ -113,6 +114,15 @@ class InspectRequest(BaseModel):
     file_path: str
 
 
+class GridRowsRequest(BaseModel):
+    file_path: str
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=100, ge=1, le=250)
+    search: str = Field(default="", max_length=200)
+    sort_column: str | None = Field(default=None, max_length=256)
+    sort_direction: str = "asc"
+
+
 class ChatRequest(BaseModel):
     message: str
     file_path: str | None = None
@@ -124,7 +134,7 @@ class ChatRequest(BaseModel):
 
 
 class ObsidianExportRequest(BaseModel):
-    title: str = Field(default="DataAI Analyst Note")
+    title: str = Field(default="RowVault Analyst Note")
     content: str
     dataset_name: str | None = None
     file_name: str | None = None
@@ -167,6 +177,7 @@ def _dataset_meta(path: Path) -> dict[str, Any]:
             "dtype": dtype,
             "kind": kind,
             "missing": int(series.isna().sum()),
+            "unique": int(series.nunique(dropna=True)),
             "sample": None if series.dropna().empty else str(series.dropna().iloc[0])[:80],
         })
     preview = frame.head(25).copy().where(pd.notnull(frame.head(25)), None)
@@ -431,9 +442,9 @@ def _inspect_dataset(source: Path) -> dict[str, Any]:
         issues.append({
             "id": "duplicates",
             "title": "Duplicate rows",
-            "description": f"Remove {dup_count} exact duplicate rows while preserving the first occurrence.",
+            "description": f"Flag {dup_count} exact duplicate rows for review while preserving every source row.",
             "affected_rows": dup_count,
-            "recommended_action": "drop_duplicates",
+            "recommended_action": "flag_duplicates",
             "default_enabled": True,
         })
     if total_missing > 0:
@@ -494,14 +505,14 @@ def _inspect_dataset(source: Path) -> dict[str, Any]:
 
     script = f"""import pandas as pd
 
-# DataAI reproducible cleaning script
+# RowVault reproducible cleaning script
 # Source: {resolved.name}
 
 df = pd.read_csv(r\"{resolved}\") if r\"{resolved}\".lower().endswith('.csv') else pd.read_excel(r\"{resolved}\")
 before_rows = len(df)
 
-# 1) Drop exact duplicate rows
-df = df.drop_duplicates()
+# 1) Flag exact duplicate rows without dropping source records
+df['__duplicate_flag__'] = df.duplicated(keep='first')
 
 # 2) Normalize currency/percent strings
 for col in df.select_dtypes(include=['object']).columns:
@@ -558,6 +569,27 @@ def get_sample(sample_id: str) -> dict[str, Any]:
     return {**item, "dataset": _dataset_meta(path)}
 
 
+@app.post("/api/datasets/rows")
+def get_dataset_rows(request: GridRowsRequest) -> dict[str, Any]:
+    path = _safe_path(request.file_path)
+    frame, _ = _read_dataframe(str(path))
+    if request.search.strip():
+        query = request.search.strip()[:200]
+        matches = frame.astype("string").apply(lambda column: column.str.contains(query, case=False, regex=False, na=False))
+        frame = frame.loc[matches.any(axis=1)]
+    total = int(len(frame))
+    if request.sort_column and request.sort_column in frame.columns:
+        ascending = request.sort_direction.lower() != "desc"
+        frame = frame.sort_values(request.sort_column, ascending=ascending, na_position="last", kind="stable")
+    start = request.offset
+    subset = frame.iloc[start : start + request.limit]
+    return {
+        "rows": json.loads(subset.to_json(orient="records", date_format="iso")),
+        "indices": [int(index) for index in subset.index.tolist()],
+        "total": total,
+    }
+
+
 @app.post("/api/upload")
 async def upload_dataset(file: UploadFile = File(...)) -> dict[str, Any]:
     suffix = Path(file.filename or "upload.csv").suffix.lower()
@@ -569,15 +601,14 @@ async def upload_dataset(file: UploadFile = File(...)) -> dict[str, Any]:
     return {"status": "success", "dataset": _dataset_meta(target)}
 
 
-def _executed_cleaning_script(source: Path, selected_issue_ids: list[str] | None = None, skip_cleaning: bool = False) -> str:
+def _executed_cleaning_script(source: Path, selected_issue_ids: list[str] | None = None, skip_cleaning: bool = False, apply_defaults: bool = True) -> str:
     selected = set(selected_issue_ids or [])
-    # If no selection provided, treat as all enabled (backward compatible).
     def enabled(key: str) -> bool:
-        return (not selected) or key in selected
+        return (apply_defaults and not selected) or key in selected
     lines = [
         "import pandas as pd",
         "",
-        "# DataAI reproducible cleaning script",
+        "# RowVault reproducible cleaning script",
         f"# Source: {source.name}",
         f"df = pd.read_csv(r\"{source}\") if r\"{source}\".lower().endswith('.csv') else pd.read_excel(r\"{source}\")",
         "before_rows = len(df)",
@@ -586,7 +617,7 @@ def _executed_cleaning_script(source: Path, selected_issue_ids: list[str] | None
         lines += ["# Cleaning skipped by user (raw analysis).", "df.to_csv('cleaned_output.csv', index=False)", "print({'rows_before': before_rows, 'rows_after': len(df), 'mode': 'raw'})"]
         return "\n".join(lines)
     if enabled('duplicates'):
-        lines += ["", "# Drop exact duplicate rows", "df = df.drop_duplicates()"]
+        lines += ["", "# Flag exact duplicate rows while preserving source records", "df['__duplicate_flag__'] = df.duplicated(keep='first')"]
     if enabled('format_normalization'):
         lines += ["", "# Normalize currency/percent strings", "for col in df.select_dtypes(include=['object']).columns:",
                   "    s = df[col].astype(str).str.replace(r'[\\$,€£₼%]', '', regex=True).str.strip()",
@@ -619,7 +650,7 @@ def inspect_dataset(request: InspectRequest) -> dict[str, Any]:
     return _inspect_dataset(source)
 
 
-def _apply_selected_cleaning(before: pd.DataFrame, selected_issue_ids: list[str] | None, skip_cleaning: bool) -> tuple[pd.DataFrame, list[dict[str, Any]], list[str]]:
+def _apply_selected_cleaning(before: pd.DataFrame, selected_issue_ids: list[str] | None, skip_cleaning: bool, apply_defaults: bool = True) -> tuple[pd.DataFrame, list[dict[str, Any]], list[str]]:
     frame = before.copy()
     audit: list[dict[str, Any]] = []
     log: list[str] = []
@@ -630,18 +661,19 @@ def _apply_selected_cleaning(before: pd.DataFrame, selected_issue_ids: list[str]
         log.append("Cleaning skipped by user (raw analysis).")
         return frame, audit, log
 
-    # If no explicit selection passed, default to all recommended actions.
-    if not selected:
+    # Legacy calls with no selected-issue field retain the default cleaning profile.
+    if not selected and apply_defaults:
         selected = {"duplicates", "missing_values", "format_normalization", "outliers"}
         def enabled(key: str) -> bool:  # type: ignore[no-redef]
             return key in selected
 
     if enabled("duplicates"):
-        dup = int(frame.duplicated().sum())
+        duplicate_mask = frame.duplicated(keep="first")
+        dup = int(duplicate_mask.sum())
+        frame["__duplicate_flag__"] = duplicate_mask
         if dup > 0:
-            frame = frame.drop_duplicates()
-            audit.append({"column":"__rows__","issue":"duplicate_rows","action":"drop_duplicates","rows_affected":dup,"before":f"{len(before)} rows","after":f"{len(frame)} rows"})
-            log.append(f"Removed {dup} duplicate rows.")
+            audit.append({"column":"__duplicate_flag__","issue":"duplicate_rows","action":"flag_duplicates","rows_affected":dup,"before":f"{len(before)} rows","after":f"{len(frame)} rows"})
+            log.append(f"Flagged {dup} duplicate rows; all source rows were preserved.")
 
     if enabled("format_normalization"):
         affected = 0
@@ -706,12 +738,16 @@ def analyze(request: AnalyzeRequest) -> dict[str, Any]:
     source = _safe_path(request.file_path)
     before, _ = _read_dataframe(str(source))
     selected = request.selected_issue_ids or []
-    use_script_path = bool(request.skip_cleaning or selected)
+    selected_provided = "selected_issue_ids" in request.model_fields_set
+    use_script_path = bool(request.skip_cleaning or selected_provided)
 
     if use_script_path:
-        cleaned, script_audit, script_log = _apply_selected_cleaning(before, selected, request.skip_cleaning)
+        cleaned, script_audit, script_log = _apply_selected_cleaning(before, selected, request.skip_cleaning, apply_defaults=not selected_provided)
         DEFAULT_CLEANED.parent.mkdir(parents=True, exist_ok=True)
         cleaned.to_csv(DEFAULT_CLEANED, index=False)
+        audit_frame = pd.DataFrame(script_audit, columns=["column", "issue", "action", "rows_affected", "before", "after"])
+        AUDIT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        audit_frame.to_csv(AUDIT_LOG_PATH, index=False)
         clean_result = {"status":"success","rows_before":len(before),"rows_after":len(cleaned),"cleaning_audit_log":script_log}
     else:
         clean_result = json.loads(profile_and_clean_data(str(source), mode="clean"))
@@ -745,10 +781,11 @@ def analyze(request: AnalyzeRequest) -> dict[str, Any]:
         # merge script audit into cleaning response for transparency
         cleaning = response.get("cleaning") or {}
         cleaning["audit_entries"] = script_audit
+        cleaning["audit_entry_count"] = len(script_audit)
         cleaning["audit_preview"] = [f"{a.get('action')} | {a.get('column')} | rows={a.get('rows_affected')} | {a.get('before')} -> {a.get('after')}" for a in script_audit][:20]
         cleaning["summary"] = script_log
         response["cleaning"] = cleaning
-    response["executed_script"] = _executed_cleaning_script(source, request.selected_issue_ids, request.skip_cleaning)
+    response["executed_script"] = _executed_cleaning_script(source, request.selected_issue_ids, request.skip_cleaning, apply_defaults=not selected_provided)
     response["script_language"] = "python"
     response["selected_issue_ids"] = request.selected_issue_ids
     response["skipped_cleaning"] = bool(request.skip_cleaning)
@@ -777,7 +814,7 @@ def _save_to_obsidian(*, title: str, answer: str, dataset_name: str, trace: list
     if not vault:
         return {"obsidian_saved": False, "obsidian_error": "OBSIDIAN_VAULT_PATH is not configured."}
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in (title or "DataAI_Report")).strip("_")[:60] or "DataAI_Report"
+    safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in (title or "RowVault_Report")).strip("_")[:60] or "RowVault_Report"
     filename = f"{safe}_{stamp}.md"
     markdown = build_obsidian_markdown(
         report_title=title,
@@ -785,7 +822,7 @@ def _save_to_obsidian(*, title: str, answer: str, dataset_name: str, trace: list
         kpi_dict={},
         summary_bullets=[line.strip("- ").strip() for line in str(answer or "").splitlines() if line.strip()][:8],
         dax_snippets="",
-        audit_summary="Generated from DataAI web workspace.",
+        audit_summary="Generated from RowVault web workspace.",
     )
     trace_list = list(trace or [])
     result = save_report_via_mcp(str(vault), filename, markdown, trace_list)
@@ -969,7 +1006,31 @@ async def voice_command(
 
 
 @app.get("/api/artifacts/{name}")
-def get_artifact(name: str):
+def get_artifact(name: str, format: str | None = None):
+    export_format = (format or "").lower()
+    if name == "cleaned" and export_format in {"json", "xlsx"}:
+        frame, _ = _read_dataframe(str(DEFAULT_CLEANED))
+        if export_format == "json":
+            return JSONResponse(
+                content=json.loads(frame.to_json(orient="records", date_format="iso")),
+                headers={"Content-Disposition": 'attachment; filename="cleaned_dataset.json"'},
+            )
+        output = io.BytesIO()
+        frame.to_excel(output, index=False)
+        output.seek(0)
+        return StreamingResponse(
+            output,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": 'attachment; filename="cleaned_dataset.xlsx"'},
+        )
+    if name == "audit" and export_format == "json":
+        if not AUDIT_LOG_PATH.exists():
+            raise HTTPException(status_code=404, detail="Artifact not found.")
+        audit_frame = pd.read_csv(AUDIT_LOG_PATH).fillna("")
+        return JSONResponse(
+            content=json.loads(audit_frame.to_json(orient="records")),
+            headers={"Content-Disposition": 'attachment; filename="rowvault_audit.json"'},
+        )
     mapping = {
         "cleaned": DEFAULT_CLEANED,
         "audit": AUDIT_LOG_PATH,

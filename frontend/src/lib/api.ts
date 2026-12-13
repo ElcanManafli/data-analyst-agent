@@ -1,4 +1,4 @@
-import type { AnalyzeResponse, DatasetMeta, SampleDataset } from "./types";
+import type { AnalyzeResponse, DatasetMeta, DatasetRowsResponse, SampleDataset } from "./types";
 
 const BASE = process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000";
 
@@ -20,6 +20,12 @@ export const api = {
   health: () => request<{ status: string; python_backend: string }>("/api/health"),
   samples: () => request<{ items: SampleDataset[] }>("/api/datasets/samples"),
   sample: (id: string) => request<{ dataset: DatasetMeta; id: string; file_path: string }>(`/api/datasets/sample/${id}`),
+  gridRows: (payload: { file_path: string; offset: number; limit: number; search: string; sort_column?: string; sort_direction?: "asc" | "desc" }) =>
+    request<DatasetRowsResponse>("/api/datasets/rows", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
   upload: async (file: File) => {
     const form = new FormData();
     form.append("file", file);
@@ -61,5 +67,5 @@ export const api = {
       body: form,
     });
   },
-  artifactUrl: (name: string) => `${BASE}/api/artifacts/${name}`,
+  artifactUrl: (name: string, format?: string) => `${BASE}/api/artifacts/${name}${format ? `?format=${encodeURIComponent(format)}` : ""}`,
 };

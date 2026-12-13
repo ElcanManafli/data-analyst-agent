@@ -3,8 +3,11 @@ export type ColumnProfile = {
   dtype: string;
   kind: string;
   missing: number;
+  unique?: number;
   sample: string | null;
 };
+
+export type DatasetRowsResponse = { rows: Record<string, unknown>[]; indices: number[]; total: number };
 
 export type DatasetMeta = {
   file_name: string;
