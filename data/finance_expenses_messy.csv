@@ -1,0 +1,31 @@
+﻿expense_id,date,department,vendor,currency,amount,category,payment_method,approved_by,notes
+E-2001,2026-02-01,Finance,CloudBooks,USD,2400.00,Software Subscription,Corporate Card,A. Aliyev,Monthly ERP
+E-2002,2026/02/01,Marketing,Meta Ads,usd,1850.00,Advertising,Corporate Card,N. Mammadova,Campaign launch
+E-2003,2026-02-02,Sales,Uber,AZN,86.40,Travel,Corporate Card,A. Aliyev,Client visit
+E-2004,02-03-2026,Operations,OfficeMart,AZN,430.00,Office Supplies,Bank Transfer,L. Huseynov,Stationery
+E-2005,2026-02-03,HR,LinkedIn,USD,1200.00,Recruiting,Corporate Card,N. Mammadova,Job posts
+E-2006,2026-02-04,Finance,CloudBooks,USD,2400.00,Software Subscription,Corporate Card,A. Aliyev,Monthly ERP
+E-2007,2026-02-05,Engineering,AWS,USD,9800.00,Cloud Infrastructure,Corporate Card,R. Ismayilov,January usage
+E-2008,2026-02-05,Marketing,Google Ads,USD,2200.00,Advertising,Corporate Card,N. Mammadova,Search ads
+E-2009,2026-02-06,Sales,Starbucks,AZN,24.50,Meals,Cash,A. Aliyev,
+E-2010,2026/02/07,Operations,City Taxi,AZN,35.00,Travel,Cash,L. Huseynov,Airport
+E-2011,2026-02-08,Engineering,Github,USD,410.00,Software Subscription,Corporate Card,R. Ismayilov,Seats
+E-2012,2026-02-09,HR,TrainingHub,EUR,760.00,Training,Bank Transfer,N. Mammadova,Workshop
+E-2013,2026-02-10,Finance,KPMG,USD,5400.00,Consulting,Bank Transfer,A. Aliyev,Quarterly review
+E-2014,2026-02-10,Finance,KPMG,USD,5400.00,Consulting,Bank Transfer,A. Aliyev,Quarterly review
+E-2015,2026-02-11,Marketing,Canva,usd,320.00,Software Subscription,Corporate Card,N. Mammadova,Design
+E-2016,2026-02-12,Operations,OfficeMart,AZN,430.00,Office Supplies,Bank Transfer,L. Huseynov,Duplicate invoice check
+E-2017,2026-02-13,Sales,Hilton,USD,890.00,Travel,Corporate Card,A. Aliyev,Conference hotel
+E-2018,2026-02-14,Engineering,AWS,USD,,Cloud Infrastructure,Corporate Card,R. Ismayilov,Missing amount
+E-2019,2026-02-15,Marketing,InfluencerOne,USD,5000.00,Advertising,Bank Transfer,N. Mammadova,One-off
+E-2020,2026-02-16,Finance,OfficeRent,AZN,12500.00,Rent,Bank Transfer,A. Aliyev,Monthly rent
+E-2021,2026-02-17,Operations,WaterSupply,AZN,180.00,Utilities,Bank Transfer,L. Huseynov,
+E-2022,2026-02-18,Engineering,DataDog,USD,2600.00,Software Subscription,Corporate Card,R. Ismayilov,Monitoring
+E-2023,2026-02-19,HR,HappyTeam,AZN,950.00,Employee Events,Cash,N. Mammadova,Team lunch
+E-2024,2026-02-20,Sales,Uber,AZN,-60.00,Travel,Corporate Card,A. Aliyev,Refund entered wrong
+E-2025,2026-02-21,Marketing,Meta Ads,USD,1850.00,Advertising,Corporate Card,N. Mammadova,Campaign launch
+E-2026,2026-02-22,Engineering,AWS,USD,42000.00,Cloud Infrastructure,Corporate Card,R. Ismayilov,Spike anomaly
+E-2027,2026-02-23,Finance,TaxService,AZN,2100.00,Professional Services,Bank Transfer,A. Aliyev,Tax filing
+E-2028,2026-02-24,Operations,CleanCo,AZN,600.00,Facilities,Bank Transfer,L. Huseynov,Office cleaning
+E-2029,2026-02-25,Sales,Booking.com,EUR,640.00,Travel,Corporate Card,A. Aliyev,Trip
+E-2030,2026-02-26,Engineering,Slack,USD,780.00,Software subscription,Corporate Card,R. Ismayilov,Seats

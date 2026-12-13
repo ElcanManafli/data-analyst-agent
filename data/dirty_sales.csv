@@ -1,0 +1,26 @@
+order_id,date,category,city,product,units_sold,revenue
+ORD-001,2026-11-01, Electronics , New York ,Laptop,5,4500
+ORD-002,2026/11/01, Clothing ,  Baku  ,Jacket,8,1200
+ORD-003,2026-11-02,Electronics,London,Monitor,4,1600
+ORD-004,2026/11/02,Home & Kitchen,Paris,Blender,6,900
+ORD-005,03-11-2026,Groceries,Berlin,Coffee Beans,12,360
+ORD-006,2026-11-03,Electronics, New York ,Headphones,7,1400
+ORD-007,2026-11-03,Clothing,Baku,T-Shirt,,580
+ORD-008,2026-11-04,Home & Kitchen,London,Kettle,3,450
+ORD-009,2026/11/04,Groceries,Paris,Olive Oil,10,
+ORD-010,2026-11-05,Sports,Tokyo,Yoga Mat,9,540
+ORD-011,2026-11-05,Electronics,Berlin,Camera,2,2400
+ORD-012,2026-11-06,Clothing,New York,Coat,-2,600
+ORD-013,2026-11-06,Groceries,London,Tea,0,0
+ORD-014,2026-11-07,Sports,Paris,Running Shoes,5,750
+ORD-015,2026-11-07,Electronics,Tokyo,Tablet,3,1800
+ORD-016,2026-11-08,Home & Kitchen,Baku,Pan,4,320
+ORD-017,2026-11-08,Clothing,Berlin,Scarf,6,300
+ORD-018,2026-11-09,Electronics, New York ,Server Rack,150,150000
+ORD-019,2026/11/09,Groceries,Berlin,Snacks,5,150
+ORD-020,2026-11-10,Groceries,Tokyo,Rice,20,400
+ORD-021,2026-11-10,Sports,Baku,Dumbbells,4,480
+ORD-022,03-11-2026,Home & Kitchen,Paris,Air Fryer,5,750
+ORD-003,2026-11-02,Electronics,London,Monitor,4,1600
+ORD-004,2026/11/02,Home & Kitchen,Paris,Blender,6,900
+ORD-010,2026-11-05,Sports,Tokyo,Yoga Mat,9,540
