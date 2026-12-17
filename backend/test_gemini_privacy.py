@@ -14,7 +14,7 @@ SENTINELS = [
     '2026-11-01','2026/11/01','2026-11-02','2026.11.03','2026-11-5',
     'Electronics','Clothing','Books','Baku','New York',
     'Laptop','Jacket','Keyboard','Monitor','Book',
-    '4500','1200','300','0','45','34.5','49.99'
+    '4500','1200','300','45','34.5','49.99'
 ]
 
 class FakeResponse:

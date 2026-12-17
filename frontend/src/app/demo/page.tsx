@@ -145,8 +145,6 @@ function rowsFromRecords(records: Record<string, unknown>[]): Row[] {
   });
 }
 
-
-
 function InsightCard({ item, onInspect }: { item: any; onInspect: (row: number) => void }) {
   return <article className="rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] p-4"><div className="flex items-start justify-between gap-3"><div><p className="font-mono text-[10px] uppercase tracking-[.1em] text-[var(--muted)]">{item.severity || 'Signal'}</p><p className="mt-1 text-sm font-medium">{item.metric || 'Anomaly'}: {String(item.value ?? '')}</p><p className="mt-1 text-xs text-[var(--muted)]">Expected {String(item.expected ?? 'n/a')} — z={String(item.z ?? 'n/a')}</p></div><button type="button" onClick={() => onInspect(Number(item.row || 0))} className="min-h-9 rounded border border-[var(--border)] px-2 text-xs text-[var(--muted)] hover:bg-[var(--surface-2)]">Inspect</button></div></article>;
 }
@@ -201,6 +199,7 @@ function datasetFromMeta(
 export default function DemoPage() {
   const [dataset, setDataset] = useState<Dataset>({ id: "", name: "No dataset", fileName: "Upload a CSV or XLSX file", rows: 0, data: [], columns: [] });
   const [availableDatasets, setAvailableDatasets] = useState<SampleDataset[]>([]);
+  const [uploadedDatasets, setUploadedDatasets] = useState<Dataset[]>([]);
   const [view, setView] = useState<View>("overview");
   const [mobilePane, setMobilePane] = useState<"assistant" | "canvas">("canvas");
   const [busy, setBusy] = useState(false);
@@ -301,7 +300,7 @@ export default function DemoPage() {
     let active = true;
     void api.samples().then(async ({ items }) => {
       if (!active) return;
-      setAvailableDatasets(items);
+      setAvailableDatasets(items.filter((item) => item.id === "retail-ops").length ? items.filter((item) => item.id === "retail-ops") : items.slice(0, 1));
       if (items[0]) await loadSample(items[0]);
     }).catch((error) => {
       if (active) showToast(error instanceof Error ? error.message : "Could not connect to the local RowVault backend.");
@@ -494,6 +493,15 @@ export default function DemoPage() {
   }
   function chooseDataset(id: string) {
     if (id === "upload") { fileRef.current?.click(); return; }
+    const uploaded = uploadedDatasets.find((item) => item.id === id);
+    if (uploaded) {
+      const requestId = cancelRequestsForDatasetChange();
+      setDatasetPath(uploaded.filePath || null);
+      setDataset(uploaded);
+      setAnalysis(null); setInspectResult(null); setApproved(false); setApproval(false); setView("overview");
+      if (uploaded.filePath) void inspectPath(uploaded.filePath, requestId);
+      return;
+    }
     const next: any = (availableDatasets as any[]).find((item) => item.id === id);
     if (!next) return;
     void loadSample(next);
@@ -503,10 +511,14 @@ export default function DemoPage() {
       const date = parseDate(String(row.date ?? ""));
       return { ...row, region: String(row.region ?? "").trim(), date: date ? date.toISOString().slice(0, 10) : String(row.date ?? ""), units: numericValue(row.units) ?? 0, revenue: numericValue(row.revenue) ?? 0 };
     });
-    if (kind === "xlsx") {
+    const safeBase = dataset.name.replace(/[^a-z0-9-_]/gi, "_");
+    if (approved && (kind === "csv" || kind === "json" || kind === "xlsx" || kind === "audit" || kind === "report")) {
       const link = document.createElement("a");
-      link.href = api.artifactUrl("cleaned", "xlsx");
-      link.download = `${dataset.name.replace(/[^a-z0-9-_]/gi, "_")}_cleaned.xlsx`;
+      if (kind === "csv") { link.href = api.artifactUrl("cleaned"); link.download = `${safeBase}_cleaned.csv`; }
+      else if (kind === "json") { link.href = api.artifactUrl("cleaned", "json"); link.download = `${safeBase}_cleaned.json`; }
+      else if (kind === "xlsx") { link.href = api.artifactUrl("cleaned", "xlsx"); link.download = `${safeBase}_cleaned.xlsx`; }
+      else if (kind === "audit") { link.href = api.artifactUrl("audit", "json"); link.download = "audit_log.json"; }
+      else if (kind === "report") { link.href = api.artifactUrl("report"); link.download = "executive_report.md"; }
       document.body.appendChild(link); link.click(); link.remove();
       return;
     }
@@ -524,7 +536,6 @@ export default function DemoPage() {
     const [filename, content, type] = files[kind];
     downloadFile(filename, content, type);
   }
-
 
   async function loadSample(sample: any) {
     const requestId = cancelRequestsForDatasetChange();
@@ -754,7 +765,9 @@ export default function DemoPage() {
       const path = ds.file_path || null;
       setDatasetPath(path);
       const displayFileName = file.name;
-      setDataset({ id: "upload", name: displayFileName.replace(/\.[^.]+$/, ""), fileName: displayFileName, rows: Number(ds.rows || 0), data: rowsFromRecords(Array.isArray(ds.preview_rows) ? ds.preview_rows : []), columns: ds.columns || [] });
+      const uploadedDs: Dataset = { id: `upload-${Date.now()}`, name: displayFileName.replace(/\.[^.]+$/, ""), fileName: displayFileName, filePath: path, rows: Number(ds.rows || 0), data: rowsFromRecords(Array.isArray(ds.preview_rows) ? ds.preview_rows : []), columns: ds.column_profiles?.map((c: any) => c.name) || ds.columns || [] };
+      setDataset(uploadedDs);
+      setUploadedDatasets((prev) => [uploadedDs, ...prev.filter((d) => d.filePath !== path)]);
       setView("overview"); setApproval(false); setApproved(false); setPipelineStep(0); setHighlightedRow(null); setAnalysis(null); setInspectResult(null);
       if (path) {
         const inspected = await inspectPath(path, requestId);
@@ -777,14 +790,13 @@ export default function DemoPage() {
 
   return <div className="flex h-[100dvh] min-h-[560px] flex-col overflow-hidden bg-[var(--bg)] text-[var(--text)]">
     <header className="z-20 flex h-14 shrink-0 items-center justify-between gap-1 border-b border-[var(--border)] bg-[var(--surface)] px-2 sm:px-5">
-      <div className="flex min-w-0 items-center gap-1 sm:gap-3"><Link href="/" aria-label="RowVault home" className="flex shrink-0 items-center gap-2 text-sm font-semibold tracking-tight"><RowVaultMark className="size-7" /><span className="hidden sm:inline">RowVault</span></Link><span className="h-5 w-px shrink-0 bg-[var(--border)]" aria-hidden="true" /><details className="relative shrink-0" onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) event.currentTarget.open = false; }}><summary aria-label={`Dataset: ${displayFileName}`} title={displayFileName} className="flex h-10 w-[128px] cursor-pointer list-none items-center justify-between gap-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2 text-[10px] sm:w-[164px] sm:px-3 sm:text-sm xl:w-[220px]"><span className="truncate xl:hidden">{dataset.id === "retail" ? "Retail Ops.csv" : dataset.id === "finance" ? "Finance Expenses" : dataset.id === "saas" ? "SaaS Metrics" : displayName}</span><span className="hidden truncate xl:inline">{displayFileName}</span><ChevronDown size={12} className="shrink-0 text-[var(--muted)]" /></summary><div role="menu" aria-label="Choose dataset" className="absolute left-0 top-full z-40 mt-1 w-56 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] p-1.5 text-[var(--text)] shadow-xl">{(availableDatasets || []).map((item: any) => <button key={String((item as any).id || (item as any).file_path || (item as any).name)} type="button" role="menuitemradio" aria-checked={dataset.id === item.id} onClick={(event) => { chooseDataset(item.id); const menu = event.currentTarget.closest("details"); if (menu) menu.open = false; }} className="flex min-h-10 w-full items-center justify-between rounded bg-[var(--surface)] px-2 text-left text-xs text-[var(--text)] hover:bg-[var(--surface-2)] hover:text-[var(--text)] focus-visible:bg-[var(--surface-2)] focus-visible:outline-2 focus-visible:outline-[var(--ring)]"><span>{String(item.fileName || item.name || "").replace(/^[0-9a-f]{8,}_/i, "")}</span>{dataset.id === item.id && <Check size={13} />}</button>)}<div className="my-1 border-t border-[var(--border)]" /><button type="button" role="menuitem" onClick={(event) => { fileRef.current?.click(); const menu = event.currentTarget.closest("details"); if (menu) menu.open = false; }} className="flex min-h-10 w-full items-center gap-2 rounded px-2 text-left text-xs text-[var(--muted)] hover:bg-[var(--surface-2)]"><Paperclip size={13} />Upload File</button></div></details></div>
+      <div className="flex min-w-0 items-center gap-1 sm:gap-3"><Link href="/" aria-label="RowVault home" className="flex shrink-0 items-center gap-2 text-sm font-semibold tracking-tight"><RowVaultMark className="size-7" /><span className="hidden sm:inline">RowVault</span></Link><span className="h-5 w-px shrink-0 bg-[var(--border)]" aria-hidden="true" /><details className="relative shrink-0" onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) event.currentTarget.open = false; }}><summary aria-label={`Dataset: ${displayFileName}`} title={displayFileName} className="flex h-10 w-[128px] cursor-pointer list-none items-center justify-between gap-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2 text-[10px] sm:w-[164px] sm:px-3 sm:text-sm xl:w-[220px]"><span className="truncate xl:hidden">{dataset.id === "retail" ? "Retail Ops.csv" : dataset.id === "finance" ? "Finance Expenses" : dataset.id === "saas" ? "SaaS Metrics" : displayName}</span><span className="hidden truncate xl:inline">{displayFileName}</span><ChevronDown size={12} className="shrink-0 text-[var(--muted)]" /></summary><div role="menu" aria-label="Choose dataset" className="absolute left-0 top-full z-40 mt-1 w-56 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] p-1.5 text-[var(--text)] shadow-xl">{[...uploadedDatasets, ...(availableDatasets || [])].map((item: any) => <button key={String((item as any).id || (item as any).file_path || (item as any).name)} type="button" role="menuitemradio" aria-checked={dataset.id === item.id} onClick={(event) => { chooseDataset(item.id); const menu = event.currentTarget.closest("details"); if (menu) menu.open = false; }} className="flex min-h-10 w-full items-center justify-between rounded bg-[var(--surface)] px-2 text-left text-xs text-[var(--text)] hover:bg-[var(--surface-2)] hover:text-[var(--text)] focus-visible:bg-[var(--surface-2)] focus-visible:outline-2 focus-visible:outline-[var(--ring)]"><span>{String(item.fileName || item.name || "").replace(/^[0-9a-f]{8,}_/i, "")}</span>{dataset.id === item.id && <Check size={13} />}</button>)}<div className="my-1 border-t border-[var(--border)]" /><button type="button" role="menuitem" onClick={(event) => { fileRef.current?.click(); const menu = event.currentTarget.closest("details"); if (menu) menu.open = false; }} className="flex min-h-10 w-full items-center gap-2 rounded px-2 text-left text-xs text-[var(--muted)] hover:bg-[var(--surface-2)]"><Paperclip size={13} />Upload File</button></div></details></div>
       <div className="flex shrink-0 items-center gap-0.5 sm:gap-2"><span aria-label="Engine status" title={provider === 'local_ollama' ? 'Local Engine: Ollama (localhost) - No cloud calls' : 'Gemini mode - headers only / approved summary only - 0 raw rows sent'} className="inline-flex size-4 shrink-0 items-center justify-center rounded-full border border-[var(--border)] text-[var(--muted)] xl:h-8 xl:w-auto xl:gap-1.5 xl:px-2"><span className={cn("size-1.5 rounded-full", provider === 'local_ollama' ? "bg-[var(--verified)]" : "bg-[var(--anomaly-amber)]")} /><span className="sr-only xl:not-sr-only">{provider === 'local_ollama' ? 'Local' : 'Gemini'}</span></span>
         <span className="hidden text-[10px] text-[var(--muted)] xl:inline">{provider === 'local_ollama' ? 'Local Engine: Ollama - Offline Mode (127.0.0.1)' : 'Gemini - Headers Only by default (0 raw rows sent)'}</span><details className="relative shrink-0" onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) event.currentTarget.open = false; }}><summary aria-label={`Model provider: ${providerLabel(provider)}`} title={providerLabel(provider)} className="flex h-10 min-w-[92px] max-w-[190px] cursor-pointer list-none items-center justify-between gap-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2 text-[10px] sm:min-w-[120px] sm:text-xs xl:min-w-[150px]"><span className="truncate"><span className="xl:hidden">{shortProviderLabel}</span><span className="hidden xl:inline">{providerLabel(provider)}</span></span><ChevronDown size={12} className="shrink-0 text-[var(--muted)]" /></summary><div role="menu" aria-label="Model provider" className="absolute right-0 top-full z-40 mt-1 w-56 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] p-1.5 text-[var(--text)] shadow-xl">{([{id:'local_ollama',label:'Local - Ollama'},{id:'gemini_headers_only',label:'Gemini - Headers Only'}] as const).map((item) => <button key={item.id} type="button" role="menuitemradio" aria-checked={provider === item.id} onClick={(event) => { setProvider(item.id); const menu = event.currentTarget.closest("details"); if (menu) menu.open = false; }} className="flex min-h-10 w-full items-center justify-between rounded bg-[var(--surface)] px-2 text-left text-xs text-[var(--text)] hover:bg-[var(--surface-2)] hover:text-[var(--text)] focus-visible:bg-[var(--surface-2)] focus-visible:outline-2 focus-visible:outline-[var(--ring)]"><span>{item.label}</span>{provider === item.id && <Check size={13} />}</button>)}</div></details><ThemeButton /><button type="button" onClick={() => setModalOpen(true)} aria-label="Download App" className="inline-flex h-10 items-center justify-center gap-1 rounded-md bg-[var(--primary)] px-2 text-[10px] font-medium text-on-primary transition-opacity hover:opacity-85 sm:px-3 sm:text-xs"><ArrowDownToLine size={13} /><span className="hidden sm:inline">Download App</span><span className="sm:hidden">Download</span></button></div>
       <input ref={fileRef} type="file" accept=".csv,.xlsx,.xls" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) void uploadFile(file); event.currentTarget.value = ""; }} />
     </header>
 
     <div className="flex h-12 shrink-0 items-center gap-1 border-b border-[var(--border)] bg-[var(--bg-subtle)] px-3 xl:hidden" role="tablist" aria-label="Workspace panel">{(["assistant", "canvas"] as const).map((pane) => <button key={pane} type="button" role="tab" aria-selected={mobilePane === pane} onClick={() => setMobilePane(pane)} className={cn("relative min-h-10 flex-1 rounded-md px-3 text-sm", mobilePane === pane ? "font-medium text-[var(--text)]" : "text-[var(--muted)]")}>{pane === "assistant" ? "Assistant" : "Canvas"}{mobilePane === pane && <motion.span layoutId="mobile-pane-active" className="absolute inset-x-0 -bottom-[7px] h-0.5 bg-[var(--text)]" />}</button>)}</div>
-
 
     <div className="border-b border-[var(--border)] bg-[var(--bg)] px-3 py-3 sm:px-5">
       <section aria-label="Prototype architecture" className="rounded-md border border-[var(--border)] bg-[var(--surface)] p-4">
@@ -793,10 +805,11 @@ export default function DemoPage() {
         <div className="mt-3 space-y-2 text-xs leading-5 text-[var(--muted)]">
           <p>1. Cloud Sandbox (Gemini API): Used in the public web demo for instant testing without installation. Raw dataset rows are not sent to Gemini — only column names and data types are used to generate Python scripts that run locally inside an isolated sandbox.</p>
           <p>2. Local & On-Premise Mode (Ollama / Qwen): Runs offline on your device or a company's internal server with no external network calls.</p>
-                  <p>Your dataset rows stay inside the local backend sandbox — only column names & data types are used to generate Python analysis scripts.</p>
+          <p>Your dataset rows stay inside the local backend sandbox — only column names & data types are used to generate Python analysis scripts.</p>
         </div>
       </section>
     </div>
+
     <div className={cn("grid min-h-0 flex-1 grid-cols-1", canvasExpanded ? "xl:grid-cols-1" : "xl:grid-cols-[minmax(0,38fr)_minmax(0,62fr)]")}>
       <section aria-label="Guided BI assistant" className={cn("min-h-0 flex-col border-[var(--border)] bg-[var(--bg)] xl:flex", mobilePane === "assistant" ? "flex" : "hidden", "xl:border-r", canvasExpanded && "xl:hidden")}>
         <div className="flex min-h-0 flex-1 flex-col"><div className="flex min-w-0 items-center justify-between gap-3 border-b border-[var(--border)] px-5 py-4"><div className="min-w-0"><h1 className="text-sm font-semibold">Guided BI Assistant</h1><p className="mt-1 truncate text-xs text-[var(--muted)]" title={displayFileName}>A private workspace for {displayName}</p></div><span className="max-w-[42%] shrink-0 truncate text-right font-mono text-[10px] text-[var(--muted)]" title={providerLabel(provider)}>{providerLabel(provider)}</span></div>

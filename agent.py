@@ -10,7 +10,7 @@ import requests
 from dotenv import load_dotenv
 from openai import OpenAI
 
-from tools import TOOL_FUNCTIONS, TOOL_SCHEMAS, get_dataframe_columns, get_workbook_context
+from tools import TOOL_FUNCTIONS, TOOL_SCHEMAS, get_dataframe_columns, get_workbook_context, inspect_workbook
 
 OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1"
 OLLAMA_HEALTH_URL = "http://127.0.0.1:11434"
@@ -298,11 +298,21 @@ def _build_headers_only_context(file_path: str, max_columns: int = 200) -> dict:
         "is_excel": False, "sheet_names": [], "data_sheets": [], "dictionary_sheets": [], "primary_sheet": None
     }
     try:
-        columns = [str(c) for c in get_dataframe_columns(str(resolved))]
+        from tools import _read_dataframe
+        frame, _ = _read_dataframe(str(resolved))
+        row_count = len(frame.index)
+        col_dtypes = {str(col): str(dtype) for col, dtype in frame.dtypes.items()}
+        columns = [str(c) for c in frame.columns]
     except Exception:
-        columns = []
+        row_count = 0
+        col_dtypes = {}
+        try:
+            columns = [str(c) for c in get_dataframe_columns(str(resolved))]
+        except Exception:
+            columns = []
     seen = set()
     safe_columns = []
+    safe_dtypes = {}
     for col in columns:
         clean = _sanitize_column_name(col)
         key = clean.casefold()
@@ -310,13 +320,21 @@ def _build_headers_only_context(file_path: str, max_columns: int = 200) -> dict:
             continue
         seen.add(key)
         safe_columns.append(clean)
+        if col in col_dtypes:
+            safe_dtypes[clean] = col_dtypes[col]
+        elif clean in col_dtypes:
+            safe_dtypes[clean] = col_dtypes[clean]
+        else:
+            safe_dtypes[clean] = "object"
         if len(safe_columns) >= max_columns:
             break
     return {
         "file_format": suffix,
+        "row_count": row_count,
         "sheet_names": [str(x) for x in (inspection.get("sheet_names") or [])][:20],
         "primary_sheet": str(inspection.get("primary_sheet")) if inspection.get("primary_sheet") else None,
         "column_names": safe_columns,
+        "column_dtypes": safe_dtypes,
         "column_count": len(columns),
         "columns_truncated": len(columns) > len(safe_columns),
     }
@@ -329,6 +347,7 @@ def _headers_only_context_block(file_path: str) -> tuple[str, dict]:
         f"File format: {ctx['file_format']}",
         f"Column count: {ctx['column_count']}",
         "Column names: " + json.dumps(ctx["column_names"], ensure_ascii=False),
+        "Column dtypes: " + json.dumps(ctx["column_dtypes"], ensure_ascii=False),
     ]
     if ctx.get("sheet_names"):
         lines.append("Excel sheets: " + json.dumps(ctx["sheet_names"], ensure_ascii=False))
@@ -733,13 +752,19 @@ def _run_gemini_headers_only_chat(question, file_path, provider_mode, model_name
     provider, client = _gemini_client_for_provider(provider_mode, model_name, api_key, custom_provider)
     context_block, context = _headers_only_context_block(file_path)
     system_prompt = (
-        "You are a data-analysis planner for RowVault. "
-        "You receive ONLY column names and file format metadata. "
+        "You are an expert data-analysis and pandas code generator for RowVault. "
+        "You receive ONLY dataset metadata: file format, row count, column names, and pandas dtypes. "
         "NEVER ask for or assume raw rows, sample values, aggregates, or tool outputs. "
         "Return STRICT JSON only with keys: "
         '{"answer":"short explanation","python_code":"pandas code or empty string","chart_spec":{"type":"bar|line|pie|none","x":"column or null","y":"column or null","agg":"sum|mean|count|none","title":"..."}}. '
-        "The python_code must use an existing DataFrame named df and may set result_df and/or result_fig. "
-        "Do not import, do not read files, do not access network. "
+        "The python_code must operate on an existing pandas DataFrame named df and may assign result_df and/or result_fig. "
+        "Universal defensive-pandas rules to apply for any dataset: \n"
+        "1. Never hardcode sample column names or assume specific columns; only use exact column names from the provided schema / column_names.\n"
+        "2. For string cleaning or operations (.str.strip(), .str.lower(), etc.), always target string/object columns explicitly using df.select_dtypes(include=['object', 'string']).columns or check pd.api.types.is_string_dtype(df[col]) — never call .str on datetime or numeric columns.\n"
+        "3. For numeric math and aggregations, coerce safely using pd.to_numeric(df[col], errors='coerce') and handle NaNs with dropna() or fillna(0) as appropriate.\n"
+        "4. For date/time operations, convert safely with pd.to_datetime(df[col], errors='coerce') before using .dt.\n"
+        "5. Handle small datasets (e.g. 5-10 rows), duplicate checks, and empty filter results gracefully without raising index/key errors.\n"
+        "6. Do not import pandas/matplotlib/etc. (they are pre-imported), do not read files, do not access network. "
         "If question is conceptual and needs no computation, set python_code to empty string."
     )
     history = _sanitize_history_for_cloud(conversation_history)
@@ -1659,6 +1684,21 @@ def _chat_fallback(question, payload):
     return "\n".join(lines)
 
 
+def _is_simple_conversational_message(question: str) -> bool:
+    text = re.sub(r"[^\w\s?']", "", str(question or "").strip().lower())
+    if not text or len(text) > 80:
+        return False
+    simple_exact = {
+        "hi", "hello", "hey", "salam", "selam", "thanks", "thank you",
+        "tesekkurler", "teşekkürler", "sag ol", "sağ ol", "ok", "okay",
+        "help", "who are you", "what can you do", "ne ede bilirsen",
+        "neler yapabilirsin", "how are you", "necesen", "necəsən",
+    }
+    if text in simple_exact:
+        return True
+    return bool(re.match(r"^(hi|hello|hey|salam|selam)\b[!?. ]*$", text))
+
+
 def run_chat_request(
     question,
     file_path="outputs/cleaned_data.csv",
@@ -1774,27 +1814,67 @@ def run_chat_request(
             _notify_step("complete", name="image_analysis")
             return answer, None, trace
 
-        skill_texts = []
-        for skill_name in ("adhoc-qa", "dynamic-analysis"):
-            skill_details = {"name": "load_skill", "skill_name": skill_name}
-            _notify_step("planned", **skill_details)
-            _notify_step("tool_start", **skill_details)
-            skill_text = TOOL_FUNCTIONS["load_skill"](skill_name)
-            _notify_step(
-                "tool_finish",
-                success=_status(skill_text) != "error",
-                **skill_details,
+        if provider_mode == PROVIDER_LOCAL and not image_bytes and _is_simple_conversational_message(question):
+            provider = _provider_config(provider_mode, model_name, api_key, custom_provider)
+            client = OpenAI(
+                base_url=provider["base_url"],
+                api_key=provider["api_key"],
+                timeout=25.0,
+                max_retries=0,
             )
-            if _status(skill_text) == "error":
-                raise ValueError(skill_text)
-            skill_texts.append(f"## {skill_name}\n{skill_text}")
-            _record({
-                "step_number": len(trace) + 1,
-                "type": "skill_loaded",
-                "name": skill_name,
-                "arguments": {},
-                "result_preview": _preview(skill_text),
-            })
+            _notify_step("planning", step_number=1, total_steps=1)
+            compact_history = _conversation_memory_block(conversation_history, max_turns=4)[:600]
+            messages = [
+                {
+                    "role": "system",
+                    "content": "You are RowVault, a local offline data assistant. Reply briefly and helpfully in the user's language.",
+                },
+                {
+                    "role": "user",
+                    "content": f"{compact_history}{question}".strip(),
+                },
+            ]
+            response = client.chat.completions.create(
+                model=provider["model"],
+                messages=messages,
+                temperature=0.2,
+            )
+            answer = (response.choices[0].message.content or "").strip() or "Hello! How can I help with your dataset?"
+            _record({"step_number": 1, "type": "final_answer", "name": "assistant", "arguments": {}, "result": answer, "result_preview": _preview(answer)})
+            _notify_step("complete", name="assistant")
+            meta = {
+                "provider_used": "ollama",
+                "model_used": provider["model"],
+                "context_mode": "local_ollama",
+                "privacy_guard_passed": True,
+                "raw_rows_sent": 0,
+                "sent_fields": ["local_runtime"],
+                "column_names_sent": [],
+            }
+            return answer, None, trace, meta
+
+        skill_texts = []
+        if provider_mode != PROVIDER_LOCAL:
+            for skill_name in ("adhoc-qa", "dynamic-analysis"):
+                skill_details = {"name": "load_skill", "skill_name": skill_name}
+                _notify_step("planned", **skill_details)
+                _notify_step("tool_start", **skill_details)
+                skill_text = TOOL_FUNCTIONS["load_skill"](skill_name)
+                _notify_step(
+                    "tool_finish",
+                    success=_status(skill_text) != "error",
+                    **skill_details,
+                )
+                if _status(skill_text) == "error":
+                    raise ValueError(skill_text)
+                skill_texts.append(f"## {skill_name}\n{skill_text}")
+                _record({
+                    "step_number": len(trace) + 1,
+                    "type": "skill_loaded",
+                    "name": skill_name,
+                    "arguments": {},
+                    "result_preview": _preview(skill_text),
+                })
 
         provider = _provider_config(provider_mode, model_name, api_key, custom_provider)
         client = OpenAI(
@@ -1817,19 +1897,32 @@ def run_chat_request(
                         continue
                     raise
 
-        memory_block = _conversation_memory_block(conversation_history)
-        schema_only = (provider.get('engine') == 'cloud') or (provider.get('privacy') == 'schema_only')
-        user_content = (
-            f"{memory_block}{_workbook_context_block(source_path)}İstifadəçi sualı: {question}\n"
-            f"Dataset yolu: {source_path}\n"
-            "Mövcud sütun adlarını alət nəticəsindən yoxla."
-        )
+        if provider_mode == PROVIDER_LOCAL:
+            memory_block = _conversation_memory_block(conversation_history, max_turns=4)[:600]
+            workbook_block = _workbook_context_block(source_path, schema_only=True)[:1200]
+            system_content = (
+                "You are RowVault, a local data analysis assistant. "
+                "Use `query_dataframe` or `run_python_analysis` to inspect or compute from the dataset. "
+                "Never invent numbers or column names; verify from tool output and answer concisely."
+            )
+            user_content = (
+                f"{memory_block}{workbook_block}Question: {question}\n"
+                f"Dataset: {source_path}"
+            )
+        else:
+            memory_block = _conversation_memory_block(conversation_history)
+            system_content = CHAT_AGENT_SYSTEM_PROMPT + "\n\nYÜKLƏNMİŞ SKILL TƏLİMATLARI:\n" + "\n\n".join(skill_texts)[:20000]
+            user_content = (
+                f"{memory_block}{_workbook_context_block(source_path)}İstifadəçi sualı: {question}\n"
+                f"Dataset yolu: {source_path}\n"
+                "Mövcud sütun adlarını alət nəticəsindən yoxla."
+            )
         if image_parts:
             user_content = [{"type": "text", "text": user_content}, *image_parts]
         messages = [
             {
                 "role": "system",
-                "content": CHAT_AGENT_SYSTEM_PROMPT + "\n\nYÜKLƏNMİŞ SKILL TƏLİMATLARI:\n" + "\n\n".join(skill_texts)[:20000],
+                "content": system_content,
             },
             {
                 "role": "user",

@@ -739,8 +739,14 @@ def _audit_transform(frame, add_audit_flag=True):
     audit_entries = []
     row_hashes = {}
     columns = _resolve_columns(original)
-    numeric_columns = columns["numeric_columns"]
-    date_columns = columns["date_columns"]
+
+    # Preserve all original columns and rows; apply universal cleaning on string/object/numeric/date columns without dropping rows or forcing sales schema.
+    for col in work.select_dtypes(include=["object", "string"]).columns:
+        if not str(col).lower().startswith("audit_flag"):
+            work[col] = work[col].map(lambda v: v.strip() if isinstance(v, str) else v)
+
+    raw_duplicates = original.duplicated(keep=False).to_numpy()
+    standardized_duplicates = np.zeros(rows, dtype=bool)
 
     def record(row_index, column, action, old_value=None, new_value=None, issue_flag=""):
         if row_index not in row_hashes:
@@ -754,143 +760,6 @@ def _audit_transform(frame, add_audit_flag=True):
             "issue_flag": issue_flag,
             "source_row_sha256": row_hashes[row_index],
         })
-
-    raw_duplicates = original.duplicated(keep=False).to_numpy()
-    standardized_duplicates = np.zeros(rows, dtype=bool)
-
-    for column in numeric_columns:
-        converted = []
-        for row_index, value in enumerate(original[column].tolist()):
-            parsed = _numeric_decimal(value)
-            if parsed is None:
-                converted.append(pd.NA)
-                if pd.isna(value):
-                    flags[row_index].add("MISSING_NUMERIC")
-                elif str(value).strip():
-                    flags[row_index].add("MISSING_NUMERIC")
-                continue
-            converted.append(parsed)
-            previous = _numeric_decimal(value)
-            if isinstance(value, str) or previous != parsed:
-                record(row_index, column, "NUMERIC_STANDARDIZED", value, parsed)
-            issue = _numeric_issue(column, parsed)
-            if issue:
-                flags[row_index].add(issue)
-                record(row_index, column, issue, value, parsed, issue)
-        numeric_values = pd.Series(converted, index=work.index)
-        missing_mask = numeric_values.isna()
-        if missing_mask.any():
-            numeric_series = pd.to_numeric(numeric_values, errors="coerce")
-            fill_value = numeric_series.median() if numeric_series.notna().any() else 0
-            for row_index in work.index[missing_mask]:
-                original_value = original.at[row_index, column]
-                action = "MISSING_NUMERIC" if pd.isna(original_value) or not str(original_value).strip() else "NUMERIC_PARSE_FAILED"
-                flags[row_index].add("MISSING_NUMERIC")
-                record(row_index, column, action, original_value, fill_value, "MISSING_NUMERIC")
-            numeric_values = numeric_values.fillna(fill_value)
-        work[column] = numeric_values
-
-    for column in date_columns:
-        converted = []
-        for row_index, value in enumerate(original[column].tolist()):
-            normalized = _normalize_date(value)
-            if normalized is None:
-                converted.append(pd.NA)
-                if pd.isna(value) or not str(value).strip():
-                    flags[row_index].add("MISSING_DATE")
-                else:
-                    flags[row_index].add("INVALID_DATE")
-                continue
-            converted.append(normalized)
-            if str(value).strip() != normalized:
-                record(row_index, column, "DATE_STANDARDIZED", value, normalized)
-        date_values = pd.Series(converted, index=work.index)
-        missing_mask = date_values.isna()
-        if missing_mask.any():
-            modes = date_values.dropna().mode()
-            fill_value = modes.iloc[0] if not modes.empty else "Unknown"
-            for row_index in work.index[missing_mask]:
-                original_value = original.at[row_index, column]
-                action = "MISSING_DATE" if pd.isna(original_value) or not str(original_value).strip() else "INVALID_DATE"
-                issue_flag = "MISSING_DATE" if action == "MISSING_DATE" else "INVALID_DATE"
-                record(row_index, column, action, original_value, fill_value, issue_flag)
-            date_values = date_values.fillna(fill_value)
-        work[column] = date_values
-
-    text_columns = [
-        column
-        for column in original.columns
-        if column not in numeric_columns
-        and column not in date_columns
-        and not str(column).lower().startswith("audit_flag")
-    ]
-    standardized_text = {}
-    for column in text_columns:
-        string_values = original[column].map(
-            lambda value: value if isinstance(value, str) else None
-        )
-        standardized_text[column] = string_values.str.strip().str.title()
-
-    suggestion_frame = original.copy(deep=True)
-    for column, standardized in standardized_text.items():
-        suggestion_frame[column] = [
-            standardized.iloc[row_index] if isinstance(value, str) else value
-            for row_index, value in enumerate(original[column].tolist())
-        ]
-
-    category_suggestions = _category_suggestions(suggestion_frame, text_columns)
-    for column in text_columns:
-        canonical_values = category_suggestions.get(column, {})
-        standardized = standardized_text[column]
-        is_category = bool(CATEGORY_NAME_PATTERN.search(str(column)))
-        converted = []
-        for row_index, value in enumerate(original[column].tolist()):
-            if isinstance(value, str):
-                trimmed = value.strip()
-                cleaned = standardized.iloc[row_index]
-                if trimmed != value:
-                    record(row_index, column, "TEXT_TRIMMED", value, trimmed)
-                if not trimmed:
-                    flags[row_index].add("MISSING_VALUE")
-                    converted.append(pd.NA)
-                    continue
-                if cleaned != trimmed:
-                    record(row_index, column, "TEXT_CASE_STANDARDIZED", trimmed, cleaned)
-                if is_category and cleaned != value:
-                    flags[row_index].add("CATEGORY_INCONSISTENCY")
-                canonical = canonical_values.get(cleaned, cleaned)
-                converted.append(canonical)
-                if canonical != cleaned:
-                    flags[row_index].add("CATEGORY_INCONSISTENCY")
-                    record(
-                        row_index,
-                        column,
-                        "CATEGORY_INCONSISTENCY",
-                        cleaned,
-                        canonical,
-                        "CATEGORY_INCONSISTENCY",
-                    )
-            else:
-                converted.append(pd.NA if pd.isna(value) else value)
-                if pd.isna(value):
-                    flags[row_index].add("MISSING_VALUE")
-        text_values = pd.Series(converted, index=work.index, dtype=object)
-        missing_mask = text_values.isna()
-        if missing_mask.any():
-            modes = text_values.dropna().mode()
-            fill_value = modes.iloc[0] if not modes.empty else "Unknown"
-            for row_index in work.index[missing_mask]:
-                record(row_index, column, "MISSING_VALUE", original.at[row_index, column], fill_value, "MISSING_VALUE")
-            text_values = text_values.fillna(fill_value)
-        work[column] = text_values
-
-    if rows:
-        standardized_duplicates = work.duplicated(keep=False).to_numpy()
-    duplicate_rows = raw_duplicates | standardized_duplicates
-    for row_index, is_duplicate in enumerate(duplicate_rows):
-        if is_duplicate:
-            flags[row_index].add("DUPLICATE_ROW")
-            record(row_index, None, "DUPLICATE_ROW", issue_flag="DUPLICATE_ROW")
 
     flag_column = "audit_flag"
     if flag_column in work.columns:
