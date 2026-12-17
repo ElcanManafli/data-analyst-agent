@@ -44,6 +44,16 @@ export type KPI = {
 
 export type ChartPoint = { label: string; value: number };
 export type ChartDef = { title: string; points: ChartPoint[]; kind: string };
+export type NumericMetric = {
+  count: number;
+  sum: number;
+  mean: number | null;
+  average: number | null;
+  min: number | null;
+  max: number | null;
+  median?: number | null;
+  missing_or_unparseable?: number;
+};
 
 export type AnalyzeResponse = {
   status: string;
@@ -51,6 +61,11 @@ export type AnalyzeResponse = {
   dataset: DatasetMeta;
   cleaned: { file_path: string; rows: number; columns: number; preview_rows: Record<string, unknown>[] };
   kpis: KPI[];
+  summary: {
+    numeric_metrics: Record<string, NumericMetric>;
+    group_breakdowns: Record<string, { name: string; revenue: number; metric: number }[]>;
+    top_n: Record<string, { name: string; revenue: number; metric: number }[]>;
+  };
   cleaning: {
     rows_before: number;
     rows_after: number;
@@ -80,4 +95,71 @@ export type ChatMessage = { id: string; role: "user" | "assistant"; content: str
 
 export type InspectIssue = { id: string; title: string; description: string; affected_rows: number; recommended_action: string; default_enabled: boolean };
 export type InspectResponse = { status: string; source: { file_name: string; file_path: string }; dataset: DatasetMeta; issues: InspectIssue[]; proposed_script: string };
-export type ChatApiResponse = { status: string; answer: string; payload: unknown; trace: unknown[]; executed_script?: string | null };
+export type PrivacyAudit = {
+  request_id: string;
+  timestamp: string;
+  provider_used: 'gemini' | 'ollama' | 'none_local_only' | string;
+  model_used?: string | null;
+  context_mode: 'headers_only' | 'approved_summary' | 'local_ollama' | string;
+  consent_given: boolean;
+  preview_id?: string | null;
+  privacy_guard_passed: boolean;
+  raw_rows_sent: number;
+  sent_fields: string[];
+  column_names_sent: string[];
+  approved_summary_sent?: Array<Record<string, unknown>> | null;
+  filtered_out_items?: Array<Record<string, unknown>>;
+  kept_local_items?: string[];
+  payload_bytes?: number;
+  exact_outbound_payload?: unknown;
+};
+
+export type ChatApiResponse = {
+  status: string;
+  answer: string;
+  payload: unknown;
+  trace: unknown[];
+  executed_script?: string | null;
+  chart?: ChartDef | null;
+  provider_used?: string | null;
+  model_used?: string | null;
+  context_mode?: string | null;
+  sent_fields?: string[];
+  column_names_sent?: string[];
+  privacy?: Record<string, unknown> | null;
+  privacy_audit?: PrivacyAudit | null;
+};
+
+export type SummaryPreviewItem = {
+  id: string;
+  label: string;
+  value: unknown;
+  unit_or_type: string;
+  source?: string;
+  included_by_default?: boolean;
+  warning?: string;
+};
+
+export type SummaryPreviewResponse = {
+  status: string;
+  preview_id: string;
+  preview_hash: string;
+  candidate_items: SummaryPreviewItem[];
+  filtered_out_items: Array<{ item: string; reason: string }>;
+  estimated_bytes: number;
+  exact_messages_preview: unknown;
+  created_at: string;
+  privacy_audit?: PrivacyAudit | null;
+};
+
+export type ExplainApprovedResponse = {
+  status: string;
+  answer: string;
+  provider_used?: string | null;
+  model_used?: string | null;
+  context_mode?: string | null;
+  sent_fields?: string[];
+  column_names_sent?: string[];
+  approved_item_count?: number;
+  privacy_audit?: PrivacyAudit | null;
+};

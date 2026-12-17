@@ -1,9 +1,13 @@
 ﻿from __future__ import annotations
 
 import io
+import hashlib
 import json
 import logging
 import os
+import time
+from uuid import uuid4
+import re
 import shutil
 import uuid
 from datetime import datetime, timezone
@@ -18,13 +22,16 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from agent import (
-    PROVIDER_BYOK,
-    PROVIDER_ENV_GEMINI,
+    LOCAL_MODEL_DEFAULT,
+    OLLAMA_BASE_URL,
     PROVIDER_LOCAL,
-    PROVIDER_MODES,
+    PROVIDER_ENV_GEMINI,
     check_ollama_status,
-    gemini_model_options,
+    default_chat_provider_mode,
+    is_configured_secret,
+    normalize_provider_mode,
     run_chat_request,
+    _env_gemini_key,
 )
 from obsidian_agent import build_obsidian_markdown, save_report_via_mcp
 from tools import (
@@ -46,6 +53,225 @@ from tools import (
 )
 
 load_dotenv(PROJECT_ROOT / ".env")
+_PREVIEW_TTL_SECONDS = 15 * 60
+_PREVIEW_STORE: dict[str, dict[str, Any]] = {}
+_PREVIEW_MAX_ITEMS = 200
+
+_SENSITIVE_COL_RE = re.compile(r"(?i)(^|[_\W])(name|full_?name|first_?name|last_?name|customer|client|user|email|mail|phone|tel|mobile|address|addr|street|id|uuid|ssn|fin|tin|card|iban|account|acct|note|comment|description|desc|url|link|ad|soyad|musteri|must[?e]ri|telefon|nomre|n[o?]mr[e?]|unvan|[u?]nvan|qeyd|kart|hesab)([_\W]|$)")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_PHONE_RE = re.compile(r"\b(?:\+?\d[\d\s().-]{7,}\d)\b")
+_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b")
+_CARD_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
+_URL_RE = re.compile(r"https?://|www\.", re.I)
+_LONG_DIGITS_RE = re.compile(r"\b\d{7,}\b")
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+def _json_bytes(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+def _contains_pii_value(value: Any) -> list[str]:
+    text = str(value or "")
+    reasons = []
+    if _EMAIL_RE.search(text): reasons.append("email_pattern")
+    if _PHONE_RE.search(text): reasons.append("phone_pattern")
+    if _IBAN_RE.search(text.replace(" ", "")): reasons.append("iban_pattern")
+    if _CARD_RE.search(text): reasons.append("card_or_long_digits")
+    if _URL_RE.search(text): reasons.append("url_pattern")
+    if _LONG_DIGITS_RE.search(text) and not reasons: reasons.append("long_digit_sequence")
+    return reasons
+
+def _is_sensitive_column(name: str) -> bool:
+    return bool(_SENSITIVE_COL_RE.search(str(name or "").strip()))
+
+def _cleanup_preview_store() -> None:
+    now = time.time()
+    expired = [k for k, v in _PREVIEW_STORE.items() if float(v.get("expires_at", 0)) <= now]
+    for k in expired:
+        _PREVIEW_STORE.pop(k, None)
+    # bound size
+    if len(_PREVIEW_STORE) > _PREVIEW_MAX_ITEMS:
+        for k in sorted(_PREVIEW_STORE.keys(), key=lambda x: _PREVIEW_STORE[x].get("created_at_ts", 0))[: len(_PREVIEW_STORE)-_PREVIEW_MAX_ITEMS]:
+            _PREVIEW_STORE.pop(k, None)
+
+def _preview_hash(items: list[dict[str, Any]]) -> str:
+    canonical = json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+def _safe_metric_value(v: Any) -> Any:
+    if isinstance(v, (int, float)):
+        if isinstance(v, float):
+            if not (v == v and abs(v) != float("inf")):
+                return None
+            return round(v, 4)
+        return v
+    if isinstance(v, str):
+        # only allow short non-PII category labels/numbers
+        if len(v) > 80: return None
+        if _contains_pii_value(v): return None
+        return v
+    if isinstance(v, list):
+        out = []
+        for x in v[:10]:
+            sv = _safe_metric_value(x)
+            if sv is not None:
+                out.append(sv)
+        return out
+    if isinstance(v, dict):
+        # flatten simple dicts of safe scalars only
+        out = {}
+        for k, val in list(v.items())[:10]:
+            sk = str(k)[:60]
+            if _is_sensitive_column(sk):
+                return None
+            sv = _safe_metric_value(val)
+            if sv is not None:
+                out[sk] = sv
+        return out
+    return None
+
+def _build_summary_preview(file_path: str, user_question: str = "", max_items: int = 8) -> dict[str, Any]:
+    _cleanup_preview_store()
+    safe_path = str(_safe_path(file_path))
+    # local-only computation
+    analysis_raw = analyze_kpis_and_anomalies(safe_path)
+    analysis = json.loads(analysis_raw)
+    if not isinstance(analysis, dict) or analysis.get("status") != "success":
+        raise HTTPException(status_code=400, detail=f"Could not build local summary preview: {analysis.get('error') if isinstance(analysis, dict) else 'analysis failed'}")
+    df, _resolved = _read_dataframe(safe_path)
+    row_count = int(len(df))
+    col_count = int(len(df.columns))
+    column_names = [str(c) for c in df.columns]
+    filtered_out: list[dict[str, str]] = []
+    candidates: list[dict[str, Any]] = []
+
+    def add_candidate(label: str, value: Any, unit_or_type: str, source: str, included_by_default=True, warning: str | None = None, column_name: str | None = None):
+        if column_name and _is_sensitive_column(column_name):
+            filtered_out.append({"item": label, "reason": "sensitive_column_name"})
+            return
+        reasons = _contains_pii_value(value)
+        if reasons:
+            filtered_out.append({"item": label, "reason": f"pii_{reasons[0]}"})
+            return
+        safe_val = _safe_metric_value(value)
+        if safe_val is None:
+            filtered_out.append({"item": label, "reason": "unsupported_or_unsafe_value"})
+            return
+        item = {
+            "id": f"m{len(candidates)+1}",
+            "label": str(label)[:120],
+            "value": safe_val,
+            "unit_or_type": str(unit_or_type)[:40],
+            "source": str(source)[:60],
+            "included_by_default": bool(included_by_default),
+        }
+        if warning:
+            item["warning"] = str(warning)[:160]
+            item["included_by_default"] = False
+        candidates.append(item)
+
+    add_candidate("Row count", row_count, "count", "dataset_shape")
+    add_candidate("Column count", col_count, "count", "dataset_shape")
+
+    numeric = analysis.get("numeric_summary") or analysis.get("numeric_metrics") or {}
+    if isinstance(numeric, dict):
+        for col, stats in list(numeric.items())[:20]:
+            if _is_sensitive_column(str(col)):
+                filtered_out.append({"item": f"Numeric stats for {col}", "reason": "sensitive_column_name"})
+                continue
+            if not isinstance(stats, dict):
+                continue
+            for metric_name, unit in [("sum","sum"),("mean","average"),("min","min"),("max","max"),("count","count")]:
+                if metric_name in stats:
+                    add_candidate(f"{col} {metric_name}", stats.get(metric_name), unit, f"numeric_summary.{col}")
+            if "pct_change" in stats:
+                add_candidate(f"{col} percent change", stats.get("pct_change"), "percent_change", f"numeric_summary.{col}")
+
+    # category counts (non-singleton only). Support both shapes.
+    cats = analysis.get("categorical_summary") or {}
+    if isinstance(cats, dict) and cats:
+        cat_items = list(cats.items())
+    else:
+        cat_items = []
+        for col, rows in (analysis.get("group_breakdowns") or {}).items():
+            if isinstance(rows, list):
+                cat_items.append((col, {"top_values": {str(r.get("name")): r.get("count", r.get("metric")) for r in rows if isinstance(r, dict)}}))
+    for col, info in cat_items[:20]:
+        if _is_sensitive_column(str(col)):
+            filtered_out.append({"item": f"Category counts for {col}", "reason": "sensitive_column_name"})
+            continue
+        top = (info or {}).get("top_values") if isinstance(info, dict) else None
+        if isinstance(top, dict):
+            safe_counts = {}
+            for k, v in list(top.items())[:10]:
+                label = str(k)
+                if _contains_pii_value(label):
+                    filtered_out.append({"item": f"{col} category '{label[:20]}'", "reason": "pii_category_label"})
+                    continue
+                try:
+                    count_v = int(float(v))
+                except Exception:
+                    continue
+                if count_v <= 1:
+                    filtered_out.append({"item": f"{col} category '{label[:40]}'", "reason": "singleton_group_count_1"})
+                    continue
+                safe_counts[label[:60]] = count_v
+            if safe_counts:
+                add_candidate(f"{col} top category counts (non-singleton)", safe_counts, "category_counts", f"categorical_summary.{col}")
+
+    # Deduplicate by label+value
+    seen = set()
+    deduped = []
+    for item in candidates:
+        key = (item["label"], json.dumps(item["value"], ensure_ascii=False, sort_keys=True))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+    candidates = deduped[:max_items]
+
+    exact_messages_preview = [
+        {"role": "system", "content": "You are a data analyst. Explain ONLY the approved aggregate metrics provided. Do not invent missing figures or request raw rows."},
+        {"role": "user", "content": f"Column names: {json.dumps(column_names[:200], ensure_ascii=False)}\nUser question: {str(user_question or '').strip()}\nApproved aggregate metrics: {json.dumps([{k:i[k] for k in ('label','value','unit_or_type')} for i in candidates if i.get('included_by_default')], ensure_ascii=False)}"},
+    ]
+    preview = {
+        "preview_id": uuid4().hex,
+        "preview_hash": _preview_hash(candidates),
+        "candidate_items": candidates,
+        "filtered_out_items": filtered_out[:100],
+        "estimated_bytes": _json_bytes(exact_messages_preview),
+        "exact_messages_preview": exact_messages_preview,
+        "column_names": column_names[:200],
+        "created_at": _now_iso(),
+        "created_at_ts": time.time(),
+        "expires_at": time.time() + _PREVIEW_TTL_SECONDS,
+        "file_path": safe_path,
+    }
+    _PREVIEW_STORE[preview["preview_id"]] = preview
+    return preview
+
+def _privacy_audit_base(*, provider_used: str, model_used: str | None, context_mode: str, consent_given: bool, preview_id: str | None, privacy_guard_passed: bool, raw_rows_sent: int, sent_fields: list[str], column_names_sent: list[str], approved_summary_sent: list[dict[str, Any]] | None, filtered_out_items: list[dict[str, Any]], kept_local_items: list[str], exact_outbound_payload: Any) -> dict[str, Any]:
+    payload = exact_outbound_payload if isinstance(exact_outbound_payload, list) else None
+    return {
+        "request_id": uuid4().hex,
+        "timestamp": _now_iso(),
+        "provider_used": provider_used,
+        "model_used": model_used,
+        "context_mode": context_mode,
+        "consent_given": bool(consent_given),
+        "preview_id": preview_id,
+        "privacy_guard_passed": bool(privacy_guard_passed),
+        "raw_rows_sent": int(raw_rows_sent),
+        "sent_fields": list(sent_fields or []),
+        "column_names_sent": list(column_names_sent or []),
+        "approved_summary_sent": approved_summary_sent,
+        "filtered_out_items": list(filtered_out_items or []),
+        "kept_local_items": list(kept_local_items or []),
+        "payload_bytes": _json_bytes(payload) if payload is not None else 0,
+        "exact_outbound_payload": payload,
+    }
+
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +353,27 @@ class ChatRequest(BaseModel):
     message: str
     file_path: str | None = None
     history: list[dict[str, Any]] = Field(default_factory=list)
-    provider_mode: str = PROVIDER_ENV_GEMINI
+    provider_mode: str | None = None
+    model_name: str | None = None
+    api_key: str | None = None
+    custom_provider: str | None = None
+
+
+class SummaryPreviewRequest(BaseModel):
+    file_path: str | None = None
+    user_question: str = ""
+    max_items: int = Field(default=8, ge=1, le=10)
+    source: str | None = "auto"  # auto|analyze|chat
+
+
+class ExplainApprovedRequest(BaseModel):
+    preview_id: str
+    preview_hash: str
+    selected_item_ids: list[str] = Field(default_factory=list)
+    user_question: str = Field(..., min_length=1, max_length=4000)
+    file_path: str | None = None
+    consent_approved: bool = False
+    provider_mode: str | None = "gemini"
     model_name: str | None = None
     api_key: str | None = None
     custom_provider: str | None = None
@@ -200,20 +446,45 @@ def _sample_by_id(sample_id: str) -> dict[str, Any]:
     raise HTTPException(status_code=404, detail="Unknown sample dataset.")
 
 
+def _engine_status() -> dict[str, Any]:
+    local_ok, local_message, models = check_ollama_status()
+    gemini_configured = is_configured_secret(_env_gemini_key())
+    default_mode = default_chat_provider_mode()
+    return {
+        "active": "gemini" if default_mode == PROVIDER_ENV_GEMINI else "local",
+        "provider_mode": default_mode,
+        "model": None if default_mode == PROVIDER_ENV_GEMINI else LOCAL_MODEL_DEFAULT,
+        "base_url": OLLAMA_BASE_URL,
+        "local_available": local_ok,
+        "local_message": local_message,
+        "local_models": (models or [])[:8],
+        "gemini_configured": gemini_configured,
+        "cloud_available": gemini_configured,
+        "privacy": "headers_only" if default_mode == PROVIDER_ENV_GEMINI else "local",
+        "default_provider": "gemini" if default_mode == PROVIDER_ENV_GEMINI else "local",
+    }
+
+
 def _health_payload() -> dict[str, Any]:
     local_ok, local_message, models = check_ollama_status()
-    gemini_key = bool(os.getenv("GEMINI_API_KEY"))
+    engine = _engine_status()
+    gemini_configured = bool(engine.get("gemini_configured"))
     return {
         "status": "ok",
-        "service": "autonomous-bi-agent-api",
+        "service": "rowvault-backend",
         "python_backend": "connected",
         "providers": {
-            "local_ollama": {"available": local_ok, "message": local_message, "models": models[:8]},
-            "gemini_env": {"configured": gemini_key},
-            "byok": {"supported": True},
-            "modes": PROVIDER_MODES,
+            "local_ollama": {"available": local_ok, "message": local_message, "models": (models or [])[:8]},
+            "gemini": {"configured": gemini_configured, "mode": "headers_only", "note": "Configured via GEMINI_API_KEY env var" if gemini_configured else "Set GEMINI_API_KEY in .env to enable Gemini (headers-only)."},
+            "modes": [PROVIDER_LOCAL, PROVIDER_ENV_GEMINI],
         },
-        "defaults": {"provider_mode": PROVIDER_ENV_GEMINI if gemini_key else PROVIDER_LOCAL},
+        "engine": engine,
+        "defaults": {
+            "provider_mode": engine["provider_mode"],
+            "model_name": engine["model"],
+            "base_url": engine["base_url"],
+            "default_provider": engine.get("default_provider"),
+        },
     }
 
 
@@ -398,6 +669,11 @@ def _analysis_response(source_path: Path, before: pd.DataFrame) -> dict[str, Any
     cleaning_diff["audit_entries"] = audit_log[:200]
     preview = cleaned.head(25).copy().where(pd.notnull(cleaned.head(25)), None)
     report_md = _report_markdown()
+    numeric_metrics = analysis.get("numeric_metrics") or {}
+    for metric in numeric_metrics.values():
+        if isinstance(metric, dict):
+            metric["average"] = metric.get("mean")
+    group_breakdowns = analysis.get("group_breakdowns") or {}
     return {
         "status": "success",
         "source": {"file_name": source_path.name, "file_path": str(source_path)},
@@ -409,6 +685,15 @@ def _analysis_response(source_path: Path, before: pd.DataFrame) -> dict[str, Any
             "preview_rows": preview.to_dict(orient="records"),
         },
         "kpis": _kpis(before, cleaned, analysis, verification if isinstance(verification, dict) else {}),
+        "summary": {
+            "numeric_metrics": numeric_metrics,
+            "group_breakdowns": group_breakdowns,
+            "top_n": {
+                column: values[:10]
+                for column, values in group_breakdowns.items()
+                if isinstance(values, list)
+            },
+        },
         "cleaning": cleaning_diff,
         "anomalies": (analysis.get("anomalies") or {}),
         "charts": _chart_payload(charts if isinstance(charts, dict) else {}, cleaned),
@@ -835,27 +1120,10 @@ def _save_to_obsidian(*, title: str, answer: str, dataset_name: str, trace: list
 
 
 def _transcribe_audio_bytes(content: bytes, mime_type: str = "audio/webm") -> str:
-    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
-    if not api_key:
-        raise HTTPException(status_code=400, detail="GEMINI_API_KEY is required for voice transcription.")
-    try:
-        from google import genai
-        from google.genai import types
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Gemini client unavailable: {exc}") from exc
-    client = genai.Client(api_key=api_key)
-    prompt = (
-        "Transcribe this voice command exactly. The language may be Azerbaijani or English. "
-        "Return only the transcript text, no commentary."
+    raise HTTPException(
+        status_code=501,
+        detail="Voice transcription is unavailable in offline mode. Use text chat instead.",
     )
-    response = client.models.generate_content(
-        model="gemini-2.0-flash",
-        contents=[prompt, types.Part.from_bytes(data=content, mime_type=mime_type or "audio/webm")],
-    )
-    text = (getattr(response, "text", None) or "").strip()
-    if not text:
-        raise HTTPException(status_code=500, detail="Transcription returned empty text.")
-    return text
 
 
 def _wants_obsidian_save(message: str) -> bool:
@@ -864,29 +1132,41 @@ def _wants_obsidian_save(message: str) -> bool:
     return any(k in q for k in keys)
 
 
-def _run_chat(message: str, path: str, request: ChatRequest) -> tuple[str, Any, Any]:
+def _run_chat(message: str, path: str, request: ChatRequest) -> tuple[str, Any, Any, dict[str, Any]]:
     history = _normalize_history(request.history)
+    provider_mode = normalize_provider_mode(request.provider_mode)
     try:
         try:
-            return run_chat_request(
+            answer, payload, trace, meta = run_chat_request(
                 message,
                 file_path=path,
                 model_name=request.model_name,
-                provider_mode=request.provider_mode,
+                provider_mode=provider_mode,
+                conversation_history=history,
                 api_key=request.api_key,
                 custom_provider=request.custom_provider,
-                conversation_history=history,
             )
         except TypeError:
-            return run_chat_request(
+            # backward compat
+            result = run_chat_request(
                 message,
                 path,
                 request.model_name,
-                request.provider_mode,
+                provider_mode,
+                None,
                 request.api_key,
                 request.custom_provider,
                 history,
             )
+            if isinstance(result, tuple) and len(result) == 4:
+                answer, payload, trace, meta = result
+            else:
+                answer, payload, trace = result
+                meta = {"provider_used": "local", "model_used": request.model_name or LOCAL_MODEL_DEFAULT, "context_mode": "local", "sent_fields": ["local_runtime"], "column_names_sent": [], "rows_sent": 0}
+        return answer, payload, trace, meta
+    except ValueError as exc:
+        # actionable config errors (missing key etc.)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Chat request failed")
         raise HTTPException(status_code=500, detail=f"Chat failed: {exc}") from exc
@@ -923,9 +1203,177 @@ def _extract_executed_script(trace: list[dict[str, Any]] | None) -> str | None:
 @app.post("/api/chat")
 def chat(request: ChatRequest) -> dict[str, Any]:
     path = str(_safe_path(request.file_path)) if request.file_path else str(DEFAULT_CLEANED)
-    answer, payload, trace = _run_chat(request.message, path, request)
+    answer, payload, trace, meta = _run_chat(request.message, path, request)
     script = _extract_executed_script(trace)
-    return {"status": "success", "answer": answer, "payload": payload, "trace": trace, "executed_script": script}
+    # Normalize privacy audit for all chat responses
+    provider_used = str(meta.get("provider_used") or ("gemini" if normalize_provider_mode(request.provider_mode) == PROVIDER_ENV_GEMINI else "ollama"))
+    if provider_used == "local":
+        provider_used = "ollama"
+    context_mode = str(meta.get("context_mode") or ("headers_only" if provider_used == "gemini" else "local_ollama"))
+    if provider_used == "ollama":
+        context_mode = "local_ollama"
+    audit = _privacy_audit_base(
+        provider_used=provider_used,
+        model_used=meta.get("model_used"),
+        context_mode=context_mode,
+        consent_given=bool(meta.get("consent_given", False)),
+        preview_id=meta.get("preview_id"),
+        privacy_guard_passed=bool(meta.get("privacy_guard_passed", True if provider_used != "gemini" else False)),
+        raw_rows_sent=int(meta.get("raw_rows_sent", 0)),
+        sent_fields=list(meta.get("sent_fields", [])),
+        column_names_sent=list(meta.get("column_names_sent", [])),
+        approved_summary_sent=meta.get("approved_summary_sent"),
+        filtered_out_items=list(meta.get("filtered_out_items", [])),
+        kept_local_items=list(meta.get("kept_local_items", ["original_uploaded_file","raw_rows","cell_values","excel_metadata_sheets","full_computed_tables","audit_log_csv","python_execution_stdout"])),
+        exact_outbound_payload=meta.get("exact_outbound_payload"),
+    )
+    # Keep legacy fields for compatibility
+    meta_out = dict(meta or {})
+    meta_out.update({k: audit[k] for k in ("request_id","timestamp","provider_used","model_used","context_mode","consent_given","preview_id","privacy_guard_passed","raw_rows_sent","sent_fields","column_names_sent","approved_summary_sent","filtered_out_items","kept_local_items","payload_bytes","exact_outbound_payload")})
+    return {
+        "status": "success",
+        "answer": answer,
+        "payload": payload,
+        "trace": trace,
+        "executed_script": script,
+        "provider_used": audit["provider_used"],
+        "model_used": audit["model_used"],
+        "context_mode": audit["context_mode"],
+        "sent_fields": audit["sent_fields"],
+        "column_names_sent": audit["column_names_sent"],
+        "privacy": meta_out,
+        "privacy_audit": audit,
+    }
+
+
+@app.post("/api/chat/summary-preview")
+def chat_summary_preview(request: SummaryPreviewRequest) -> dict[str, Any]:
+    path = str(_safe_path(request.file_path)) if request.file_path else str(DEFAULT_CLEANED)
+    preview = _build_summary_preview(path, request.user_question, request.max_items)
+    audit = _privacy_audit_base(
+        provider_used="none_local_only",
+        model_used=None,
+        context_mode="approved_summary",
+        consent_given=False,
+        preview_id=preview["preview_id"],
+        privacy_guard_passed=True,
+        raw_rows_sent=0,
+        sent_fields=[],
+        column_names_sent=[],
+        approved_summary_sent=None,
+        filtered_out_items=preview.get("filtered_out_items", []),
+        kept_local_items=["original_uploaded_file","raw_rows","cell_values","excel_metadata_sheets","full_computed_tables","audit_log_csv","python_execution_stdout"],
+        exact_outbound_payload=None,
+    )
+    return {
+        "status": "success",
+        "provider_used": "none_local_only",
+        "model_used": None,
+        "context_mode": "approved_summary",
+        "sent_fields": [],
+        "column_names_sent": [],
+        "privacy_audit": audit,
+        **{k: preview[k] for k in ("preview_id","preview_hash","candidate_items","filtered_out_items","estimated_bytes","exact_messages_preview","created_at")},
+    }
+
+
+@app.post("/api/chat/explain-approved")
+def chat_explain_approved(request: ExplainApprovedRequest) -> dict[str, Any]:
+    _cleanup_preview_store()
+    if request.consent_approved is not True:
+        raise HTTPException(status_code=403, detail="Consent required: set consent_approved=true after reviewing the exact preview.")
+    preview = _PREVIEW_STORE.get(request.preview_id)
+    if not preview:
+        raise HTTPException(status_code=400, detail="Preview not found or expired. Generate a new summary preview.")
+    if str(request.preview_hash) != str(preview.get("preview_hash")):
+        raise HTTPException(status_code=400, detail="Preview hash mismatch. Regenerate the summary preview.")
+    if request.file_path:
+        req_path = str(_safe_path(request.file_path))
+        if req_path != str(preview.get("file_path")):
+            raise HTTPException(status_code=400, detail="Preview file_path mismatch.")
+    selected_ids = [str(x) for x in (request.selected_item_ids or [])]
+    if not selected_ids:
+        raise HTTPException(status_code=400, detail="Select at least one approved summary item.")
+    allowed = {str(item["id"]): item for item in (preview.get("candidate_items") or [])}
+    unknown = [i for i in selected_ids if i not in allowed]
+    if unknown:
+        raise HTTPException(status_code=400, detail="Selected items do not match the stored preview.")
+    selected_items = [allowed[i] for i in selected_ids][:10]
+    # Re-run PII guard on final selected metrics
+    for item in selected_items:
+        blob = json.dumps(item, ensure_ascii=False)
+        reasons = _contains_pii_value(blob)
+        if reasons or _is_sensitive_column(str(item.get("label") or "")):
+            raise HTTPException(status_code=400, detail=f"Privacy guard blocked selected item: {item.get('id')}")
+
+    provider_mode = normalize_provider_mode(request.provider_mode or PROVIDER_ENV_GEMINI)
+    if provider_mode != PROVIDER_ENV_GEMINI:
+        # approved-summary endpoint is specifically for Gemini cloud explanation; keep behavior explicit
+        raise HTTPException(status_code=400, detail="Approved-summary explanation currently supports provider_mode='gemini' only.")
+
+    column_names = list(preview.get("column_names") or [])[:200]
+    approved_summary_sent = [{k: item[k] for k in ("id","label","value","unit_or_type")} for item in selected_items]
+    system_prompt = (
+        "You are a data analyst. Explain ONLY the approved aggregate metrics provided by the user. "
+        "Do not invent missing figures, do not request raw rows, and do not mention individual records. "
+        "If the answer is uncertain from aggregates alone, say so clearly."
+    )
+    user_content = (
+        "Column names (headers only): " + json.dumps(column_names, ensure_ascii=False)
+        + "\nUser question: " + str(request.user_question).strip()
+        + "\nApproved aggregate metrics (user-approved): " + json.dumps(approved_summary_sent, ensure_ascii=False)
+        + "\nWrite a concise explanation based only on these metrics."
+    )
+    messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content}]
+
+    # Reuse Gemini-compatible call path with explicit guard
+    from agent import _gemini_client_for_provider, _payload_bytes, _assert_no_pii
+    provider, client = _gemini_client_for_provider(provider_mode, request.model_name, request.api_key, request.custom_provider)
+    # Guard: only allowed fields
+    for msg in messages:
+        _assert_no_pii(json.dumps(msg, ensure_ascii=False), "approved-summary outbound payload")
+    # no raw-row markers
+    blob = json.dumps(messages, ensure_ascii=False).lower()
+    for marker in ["raw_rows", "sample_rows", "preview_rows", "audit_log", "traceback"]:
+        if marker in blob:
+            raise HTTPException(status_code=400, detail=f"Privacy guard blocked marker: {marker}")
+
+    request_payload = {"model": provider["model"], "messages": messages}
+    try:
+        response = client.chat.completions.create(**request_payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Approved-summary Gemini call failed")
+        raise HTTPException(status_code=502, detail=f"Gemini request failed: {exc}") from exc
+    answer = str(response.choices[0].message.content or "").strip()
+    audit = _privacy_audit_base(
+        provider_used="gemini",
+        model_used=provider.get("model"),
+        context_mode="approved_summary",
+        consent_given=True,
+        preview_id=request.preview_id,
+        privacy_guard_passed=True,
+        raw_rows_sent=0,
+        sent_fields=["column_names", "user_question", "approved_summary_metrics"],
+        column_names_sent=column_names,
+        approved_summary_sent=approved_summary_sent,
+        filtered_out_items=preview.get("filtered_out_items", []),
+        kept_local_items=["original_uploaded_file","raw_rows","cell_values","excel_metadata_sheets","full_computed_tables","audit_log_csv","python_execution_stdout"],
+        exact_outbound_payload=messages,
+    )
+    return {
+        "status": "success",
+        "answer": answer,
+        "provider_used": audit["provider_used"],
+        "model_used": audit["model_used"],
+        "context_mode": audit["context_mode"],
+        "sent_fields": audit["sent_fields"],
+        "column_names_sent": audit["column_names_sent"],
+        "privacy": audit,
+        "privacy_audit": audit,
+        "approved_item_count": len(approved_summary_sent),
+    }
 
 
 @app.post("/api/obsidian/export")
@@ -951,7 +1399,7 @@ async def voice_command(
     file_path: str | None = Form(default=None),
     dataset_id: str | None = Form(default=None),
     history: str = Form(default="[]"),
-    provider_mode: str = Form(default=PROVIDER_ENV_GEMINI),
+    provider_mode: str = Form(default=PROVIDER_LOCAL),
     model_name: str | None = Form(default=None),
     api_key: str | None = Form(default=None),
     custom_provider: str | None = Form(default=None),
@@ -960,6 +1408,11 @@ async def voice_command(
     content = await audio.read()
     if not content:
         raise HTTPException(status_code=400, detail="Audio file is empty.")
+    engine = _engine_status()
+    effective_mode = provider_mode or engine.get("provider_mode") or PROVIDER_LOCAL
+    is_local = effective_mode == PROVIDER_LOCAL or str(effective_mode).lower().startswith("local")
+    if is_local and engine.get("active") == "local":
+        raise HTTPException(status_code=400, detail="Voice transcription requires cloud mode (Gemini). Local/offline mode blocks cloud calls. Switch to Gemini/cloud demo mode.")
     transcript = _transcribe_audio_bytes(content, audio.content_type or "audio/webm")
     try:
         parsed_history = json.loads(history) if history else []

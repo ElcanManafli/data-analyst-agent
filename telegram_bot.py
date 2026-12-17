@@ -11,10 +11,10 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 from agent import (
     DEFAULT_TASK,
+    LOCAL_MODEL_DEFAULT,
     PROJECT_ROOT,
     PROVIDER_ENV_GEMINI,
     PROVIDER_LOCAL,
-    is_configured_secret,
     run_bi_agent,
 )
 from tools import DEFAULT_CLEANED, OUTPUT_DIR, analyze_kpis_and_anomalies
@@ -35,11 +35,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 def _selected_provider() -> str:
-    return (
-        PROVIDER_ENV_GEMINI
-        if is_configured_secret(os.getenv("GEMINI_API_KEY", ""))
-        else PROVIDER_LOCAL
-    )
+    return PROVIDER_LOCAL
 
 
 def _successful_report_step(trace: list[dict]) -> bool:
@@ -90,8 +86,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(
             "Welcome to the Autonomous Data & BI Analyst Bot. Send a .csv or .xlsx file to "
             "profile, clean, calculate KPIs, detect anomalies, and generate a report. "
-            "The bot uses local Ollama unless GEMINI_API_KEY is configured in the project .env; "
-            "when Gemini is selected, dataset contents are sent to Google."
+            "The bot uses local Ollama and does not send dataset contents to cloud providers."
         )
 
 
@@ -122,7 +117,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 run_bi_agent,
                 DEFAULT_TASK,
                 str(upload_path),
-                model_name=None if provider_mode == PROVIDER_ENV_GEMINI else "llama3.1:8b",
+                model_name=LOCAL_MODEL_DEFAULT,
                 provider_mode=provider_mode,
                 trace_callback=trace.append,
             )

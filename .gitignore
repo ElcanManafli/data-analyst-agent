@@ -17,7 +17,5 @@ temp/
 outputs/
 history/
 data/telegram_upload.*
-.streamlit/*
-!.streamlit/config.toml
 .pytest_cache/
 obsidian_vault/

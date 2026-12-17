@@ -288,10 +288,17 @@ def inspect_workbook(file_path):
     return result
 
 
-def get_workbook_context(file_path):
+def get_workbook_context(file_path, schema_only=False):
     inspection = inspect_workbook(file_path)
     if not inspection["is_excel"]:
-        return ""
+        if not schema_only:
+            return ""
+        try:
+            df = _read_dataframe(file_path)
+            cols = ", ".join([f"{c} ({str(df[c].dtype)})" for c in df.columns[:120]])
+            return f"Dataset schema (rows={len(df)}, columns={len(df.columns)}): {cols}\nPrivacy mode: schema-only. Raw rows/cell values are not included."
+        except Exception:
+            return ""
     parts = []
     if inspection["error"]:
         parts.append(f"Excel vərəq yoxlaması uğursuz oldu: {inspection['error']}")
@@ -756,13 +763,11 @@ def _audit_transform(frame, add_audit_flag=True):
         for row_index, value in enumerate(original[column].tolist()):
             parsed = _numeric_decimal(value)
             if parsed is None:
-                converted.append(value)
+                converted.append(pd.NA)
                 if pd.isna(value):
                     flags[row_index].add("MISSING_NUMERIC")
-                    record(row_index, column, "MISSING_NUMERIC", value, value, "MISSING_NUMERIC")
                 elif str(value).strip():
                     flags[row_index].add("MISSING_NUMERIC")
-                    record(row_index, column, "NUMERIC_PARSE_FAILED", value, value, "MISSING_NUMERIC")
                 continue
             converted.append(parsed)
             previous = _numeric_decimal(value)
@@ -772,25 +777,45 @@ def _audit_transform(frame, add_audit_flag=True):
             if issue:
                 flags[row_index].add(issue)
                 record(row_index, column, issue, value, parsed, issue)
-        work[column] = pd.Series(converted, index=work.index)
+        numeric_values = pd.Series(converted, index=work.index)
+        missing_mask = numeric_values.isna()
+        if missing_mask.any():
+            numeric_series = pd.to_numeric(numeric_values, errors="coerce")
+            fill_value = numeric_series.median() if numeric_series.notna().any() else 0
+            for row_index in work.index[missing_mask]:
+                original_value = original.at[row_index, column]
+                action = "MISSING_NUMERIC" if pd.isna(original_value) or not str(original_value).strip() else "NUMERIC_PARSE_FAILED"
+                flags[row_index].add("MISSING_NUMERIC")
+                record(row_index, column, action, original_value, fill_value, "MISSING_NUMERIC")
+            numeric_values = numeric_values.fillna(fill_value)
+        work[column] = numeric_values
 
     for column in date_columns:
         converted = []
         for row_index, value in enumerate(original[column].tolist()):
             normalized = _normalize_date(value)
             if normalized is None:
-                converted.append(value)
-                action = "MISSING_DATE" if pd.isna(value) or not str(value).strip() else "UNPARSED_DATE"
-                if action == "UNPARSED_DATE":
-                    flags[row_index].add("INVALID_DATE")
-                    record(row_index, column, "INVALID_DATE", value, value, "INVALID_DATE")
+                converted.append(pd.NA)
+                if pd.isna(value) or not str(value).strip():
+                    flags[row_index].add("MISSING_DATE")
                 else:
-                    record(row_index, column, action, value, value)
+                    flags[row_index].add("INVALID_DATE")
                 continue
             converted.append(normalized)
             if str(value).strip() != normalized:
                 record(row_index, column, "DATE_STANDARDIZED", value, normalized)
-        work[column] = pd.Series(converted, index=work.index)
+        date_values = pd.Series(converted, index=work.index)
+        missing_mask = date_values.isna()
+        if missing_mask.any():
+            modes = date_values.dropna().mode()
+            fill_value = modes.iloc[0] if not modes.empty else "Unknown"
+            for row_index in work.index[missing_mask]:
+                original_value = original.at[row_index, column]
+                action = "MISSING_DATE" if pd.isna(original_value) or not str(original_value).strip() else "INVALID_DATE"
+                issue_flag = "MISSING_DATE" if action == "MISSING_DATE" else "INVALID_DATE"
+                record(row_index, column, action, original_value, fill_value, issue_flag)
+            date_values = date_values.fillna(fill_value)
+        work[column] = date_values
 
     text_columns = [
         column
@@ -825,6 +850,10 @@ def _audit_transform(frame, add_audit_flag=True):
                 cleaned = standardized.iloc[row_index]
                 if trimmed != value:
                     record(row_index, column, "TEXT_TRIMMED", value, trimmed)
+                if not trimmed:
+                    flags[row_index].add("MISSING_VALUE")
+                    converted.append(pd.NA)
+                    continue
                 if cleaned != trimmed:
                     record(row_index, column, "TEXT_CASE_STANDARDIZED", trimmed, cleaned)
                 if is_category and cleaned != value:
@@ -842,10 +871,18 @@ def _audit_transform(frame, add_audit_flag=True):
                         "CATEGORY_INCONSISTENCY",
                     )
             else:
-                converted.append(value)
+                converted.append(pd.NA if pd.isna(value) else value)
                 if pd.isna(value):
-                    record(row_index, column, "MISSING_VALUE", value, value)
-        work[column] = pd.Series(converted, index=work.index)
+                    flags[row_index].add("MISSING_VALUE")
+        text_values = pd.Series(converted, index=work.index, dtype=object)
+        missing_mask = text_values.isna()
+        if missing_mask.any():
+            modes = text_values.dropna().mode()
+            fill_value = modes.iloc[0] if not modes.empty else "Unknown"
+            for row_index in work.index[missing_mask]:
+                record(row_index, column, "MISSING_VALUE", original.at[row_index, column], fill_value, "MISSING_VALUE")
+            text_values = text_values.fillna(fill_value)
+        work[column] = text_values
 
     if rows:
         standardized_duplicates = work.duplicated(keep=False).to_numpy()

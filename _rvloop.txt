@@ -1,0 +1,49 @@
+for tool_round in range(3):
+            _notify_step("planning", step_number=tool_round + 1, total_steps=3)
+            response = _call(tool_request)
+            assistant_message = response.choices[0].message
+            calls = assistant_message.tool_calls or []
+            if not calls:
+                if tool_round == 0:
+                    messages.append({"role": "assistant", "content": assistant_message.content or ""})
+                    messages.append({
+                        "role": "user",
+                        "content": "Yalnız bir alət çağır: query_dataframe və ya run_python_analysis.",
+                    })
+                    continue
+                break
+
+            serialized_calls = []
+            for call in calls:
+                serialized_call = {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.function.name,
+                        "arguments": call.function.arguments or "{}",
+                    },
+                }
+                extra_content = _tool_call_extra_content(call)
+                if extra_content:
+                    serialized_call["extra_content"] = extra_content
+                serialized_calls.append(serialized_call)
+            messages.append({
+                "role": "assistant",
+                "content": assistant_message.content or "",
+                "tool_calls": serialized_calls,
+            })
+
+            executed = False
+            for call in calls:
+                tool_name = call.function.name
+                arguments = _normalize_arguments(_decode_arguments(call.function.arguments), tool_name)
+                step_details = {
+                    "name": tool_name,
+                    "mode": arguments.get("mode"),
+                    "step_number": tool_round + 1,
+                }
+                _notify_step("planned", **step_details)
+                _notify_step("tool_start", **step_details)
+                if tool_name == "save_to_obsidian":
+                    if not str(arguments.get("title", "")).strip() or not str(arguments.get("content", "")).strip():
+                        result = _json

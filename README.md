@@ -22,7 +22,7 @@ Small-to-medium business owners, operations managers, financial teams, and data 
 - **Automated BI Analysis:** Profiles schemas, standardizes messy dates/currencies/strings, computes business KPIs, and highlights statistical anomalies.
 - **Transparent Execution:** Generates auditable analysis steps and clean artifacts instead of black-box guesses.
 - **Hybrid AI Privacy (Local or Cloud):** Run 100% offline with local **Ollama** so sensitive financial and client files never leave your machine, or switch to **Gemini** / **OpenRouter** when cloud models are preferred.
-- **Ecosystem Integrations:** Built-in modules for **Excel**, **Google Sheets**, **Obsidian Vault** reporting, and **Telegram Bot** alerts/interactions.
+- **Ecosystem Integrations:** Excel file import, **Obsidian Vault** reporting, and **Telegram Bot** alerts/interactions.
 
 ---
 
@@ -38,10 +38,10 @@ flowchart TD
     U["User / Next.js UI (frontend/)"] -->|HTTP| API["FastAPI API (backend/main.py)"]
     API -->|Analysis & Chat| A["Agent Orchestrator (agent.py)"]
     A -->|LLM Request| L{"Model Provider"}
-    L -->|Local / Offline| O["Ollama (llama3.1:8b)"]
+    L -->|Local / Offline| O["Ollama (qwen2.5-coder:7b)"]
     L -->|Cloud / BYOK| G["Gemini / OpenRouter or Compatible API"]
     API -->|Data Operations| T["tools.py: Profiling, Cleaning, KPIs, Anomalies, Reports"]
-    A -->|Optional Integrations| B["Excel, Google Sheets, Obsidian, Telegram"]
+    A -->|Optional Integrations| B["Obsidian, Telegram"]
     T -->|Generated Artifacts| F[("outputs/")]
     API --> U
 ```
@@ -65,7 +65,7 @@ When the local FastAPI engine (`backend/main.py`) is running, the demo also conn
 - **Backend API (`backend/main.py`):** FastAPI server (`api_server.py` is maintained as a compatibility entry point).
 - **Agent & Analytics Engine:** `agent.py` orchestrates LLM calls and tool execution; `tools.py` handles profiling, non-destructive cleaning, KPI/anomaly detection, and report generation.
 - **Model Providers:** Local **Ollama** (via OpenAI-compatible endpoint), **Google Gemini**, and **OpenRouter** (or compatible OpenAI-style providers).
-- **Integrations:** Native repository modules for Excel, Google Sheets, Obsidian, and Telegram.
+- **Integrations:** Excel file import, Obsidian reporting, and Telegram bot support.
 
 ### Generated Artifacts (`outputs/`)
 Analysis runs write these files under `outputs/` (names match `tools.py`):
@@ -109,13 +109,14 @@ To point the frontend to a custom backend URL, set `NEXT_PUBLIC_API_BASE_URL` in
 ## Model Setup
 
 ### Option A: Local & Offline (Ollama)
-Install [Ollama](https://ollama.com) and pull the default model once:
+Install [Ollama](https://ollama.com) and download the local models before going offline:
 
 ```bash
-ollama pull llama3.1:8b
+ollama pull qwen2.5-coder:7b
+ollama pull qwen2.5:7b
 ```
 
-With a local model active, dataset contents remain strictly on your local machine.
+RowVault defaults to `http://127.0.0.1:11434` and `qwen2.5-coder:7b`, with `qwen2.5:7b` as a local fallback. Web API chat and analysis use the local backend and do not switch to a cloud provider when Ollama is unavailable.
 
 ### Option B: Cloud Providers (Gemini / OpenRouter)
 Add your API key to the repository-root `.env` file:
@@ -141,7 +142,6 @@ Everything is optional — RowVault runs local-first with no keys. Copy `.env.ex
 | `NEXT_PUBLIC_API_BASE_URL` | Frontend (`frontend/.env.local`) | Base URL of the FastAPI engine (defaults to `http://localhost:8000`). |
 | `DATABASE_URL` | Frontend server (`/api/waitlist`) | Postgres connection string for waitlist signups; if unset, the waitlist runs in demo mode. |
 | `TELEGRAM_BOT_TOKEN` | Launcher / `telegram_bot.py` | Starts the optional Telegram bot when set. |
-| `GOOGLE_SERVICE_ACCOUNT_JSON` | `app.py`, `sheets_live_bridge.py` | Path to a service-account JSON for Google Sheets access. |
 | `OBSIDIAN_VAULT_PATH` | `backend/main.py` | Vault folder for Obsidian Markdown exports (defaults to `./obsidian_vault`). |
 | `BI_ENABLE_PNG_EXPORT` | `tools.py` | Set to `1` to enable optional Kaleido PNG chart rendering. |
 

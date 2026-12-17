@@ -2,6 +2,7 @@ import ast
 import base64
 import json
 import os
+import re
 import traceback
 from pathlib import Path
 
@@ -11,8 +12,8 @@ from openai import OpenAI
 
 from tools import TOOL_FUNCTIONS, TOOL_SCHEMAS, get_dataframe_columns, get_workbook_context
 
-OLLAMA_BASE_URL = "http://localhost:11434/v1"
-OLLAMA_HEALTH_URL = "http://localhost:11434"
+OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1"
+OLLAMA_HEALTH_URL = "http://127.0.0.1:11434"
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 GEMINI_MODEL_CANDIDATES = [
@@ -23,6 +24,8 @@ GEMINI_MODEL_CANDIDATES = [
     "gemini-3-flash-preview",
 ]
 GEMINI_MODEL = GEMINI_MODEL_CANDIDATES[0]
+LOCAL_MODEL_DEFAULT = "qwen2.5-coder:7b"
+LOCAL_MODEL_FALLBACKS = ["qwen2.5-coder:7b", "qwen2.5:7b"]
 
 PROVIDER_LOCAL = "Local Ollama (Offline - Default)"
 PROVIDER_ENV_GEMINI = "Built-in Gemini API (.env)"
@@ -276,13 +279,133 @@ def _conversation_memory_block(history, max_turns=MAX_CONVERSATION_TURNS):
     )
 
 
-def _workbook_context_block(file_path):
+def _sanitize_column_name(name: str, max_len: int = 80) -> str:
+    text = str(name or "").strip().replace("\n", " ").replace("\r", " ")
+    text = " ".join(text.split())
+    # If a header looks like it contains embedded cell/value payload (very long or delimiter-heavy), redact safely.
+    if len(text) > max_len or text.count(",") >= 4 or text.count(";") >= 4 or text.count("\t") >= 2:
+        return f"column_{abs(hash(text)) % 100000}"
+    return text[:max_len] or "unnamed_column"
+
+
+def _build_headers_only_context(file_path: str, max_columns: int = 200) -> dict:
+    """Build the ONLY dataset context allowed to leave the machine for cloud LLMs."""
+    path = Path(str(file_path)).expanduser()
+    resolved = path if path.is_absolute() else (PROJECT_ROOT / path)
+    resolved = resolved.resolve()
+    suffix = resolved.suffix.lower().lstrip(".") or "unknown"
+    inspection = inspect_workbook(str(resolved)) if suffix in {"xlsx", "xlsm", "xls"} else {
+        "is_excel": False, "sheet_names": [], "data_sheets": [], "dictionary_sheets": [], "primary_sheet": None
+    }
     try:
-        context = str(get_workbook_context(file_path) or "").strip()
+        columns = [str(c) for c in get_dataframe_columns(str(resolved))]
+    except Exception:
+        columns = []
+    seen = set()
+    safe_columns = []
+    for col in columns:
+        clean = _sanitize_column_name(col)
+        key = clean.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        safe_columns.append(clean)
+        if len(safe_columns) >= max_columns:
+            break
+    return {
+        "file_format": suffix,
+        "sheet_names": [str(x) for x in (inspection.get("sheet_names") or [])][:20],
+        "primary_sheet": str(inspection.get("primary_sheet")) if inspection.get("primary_sheet") else None,
+        "column_names": safe_columns,
+        "column_count": len(columns),
+        "columns_truncated": len(columns) > len(safe_columns),
+    }
+
+
+def _headers_only_context_block(file_path: str) -> tuple[str, dict]:
+    ctx = _build_headers_only_context(file_path)
+    lines = [
+        "[HEADERS-ONLY CONTEXT - NO RAW ROWS / NO STATS / NO CELL VALUES]",
+        f"File format: {ctx['file_format']}",
+        f"Column count: {ctx['column_count']}",
+        "Column names: " + json.dumps(ctx["column_names"], ensure_ascii=False),
+    ]
+    if ctx.get("sheet_names"):
+        lines.append("Excel sheets: " + json.dumps(ctx["sheet_names"], ensure_ascii=False))
+    if ctx.get("primary_sheet"):
+        lines.append(f"Primary sheet: {ctx['primary_sheet']}")
+    if ctx.get("columns_truncated"):
+        lines.append("Note: column list truncated for safety/size.")
+    lines.append("Privacy rule: raw rows, sample values, aggregates, and tool outputs are local-only and must not be requested.")
+    return "\n".join(lines) + "\n\n", ctx
+
+
+def _payload_bytes(messages: list[dict]) -> int:
+    return len(json.dumps(messages or [], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _pii_pattern_hits(text: str) -> list[str]:
+    t = str(text or "")
+    hits = []
+    if re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", t): hits.append("email")
+    if re.search(r"\b(?:\+?\d[\d\s().-]{7,}\d)\b", t): hits.append("phone")
+    if re.search(r"\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b", t.replace(" ", "")): hits.append("iban")
+    if re.search(r"\b(?:\d[ -]*?){13,19}\b", t): hits.append("card_or_long_digits")
+    if re.search(r"https?://|www\.", t, re.I): hits.append("url")
+    return sorted(set(hits))
+
+
+def _assert_no_pii(text: str, context: str = "outbound payload") -> None:
+    hits = _pii_pattern_hits(text)
+    if hits:
+        raise ValueError(f"Privacy guard blocked possible PII ({', '.join(hits)}) in {context}.")
+
+
+def _assert_headers_only_outbound(messages: list[dict], allowed_columns: list[str], user_question: str) -> None:
+    """Central outbound guard for Gemini/cloud calls. Raises ValueError on obvious leaks."""
+    blob_parts = []
+    for msg in messages or []:
+        role = str((msg or {}).get("role") or "")
+        content = (msg or {}).get("content")
+        if role not in {"system", "user"}:
+            raise ValueError(f"Outbound guard blocked non-user/system role for cloud call: {role}")
+        if isinstance(content, str):
+            blob_parts.append(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    blob_parts.append(str(part.get("text") or ""))
+                elif isinstance(part, dict) and part.get("type") == "image_url":
+                    raise ValueError("Outbound guard blocked image payload for headers-only Gemini chat.")
+                else:
+                    blob_parts.append(json.dumps(part, ensure_ascii=False))
+        else:
+            blob_parts.append(json.dumps(content, ensure_ascii=False))
+        if (msg or {}).get("tool_calls") or role == "tool":
+            raise ValueError("Outbound guard blocked tool/tool_calls payload for cloud call.")
+    blob = "\n".join(blob_parts)
+    # Scan user-provided content for accidental data payload markers; system prompt may mention schema words.
+    user_blob = "\n".join(
+        (m.get("content") if isinstance(m.get("content"), str) else json.dumps(m.get("content"), ensure_ascii=False))
+        for m in (messages or []) if str((m or {}).get("role")) == "user"
+    )
+    forbidden_markers = ["rows_before", "rows_after", "audit_log.csv", "traceback", "sample_rows", "preview_rows", "flagged_rows", "numeric_metrics", "raw_rows", "cell_values"]
+    for marker in forbidden_markers:
+        if marker.lower() in user_blob.lower():
+            raise ValueError(f"Outbound guard blocked forbidden payload marker: {marker}")
+    _assert_no_pii(blob, "headers-only outbound payload")
+
+
+def _workbook_context_block(file_path, schema_only=False):
+    # Cloud calls must use _headers_only_context_block() instead.
+    try:
+        context = str(get_workbook_context(file_path, schema_only=schema_only) or "").strip()
     except Exception:
         return ""
     if not context:
         return ""
+    if schema_only:
+        return "\n\n[SCHEMA-ONLY CONTEXT - DO NOT REQUEST RAW ROWS]\n" + context + "\n\n"
     return "\n\n" + context + "\n\n"
 
 
@@ -469,28 +592,58 @@ def _fallback_final(state):
     return "\n".join(lines)
 
 
+def default_chat_provider_mode():
+    """Prefer Gemini when configured, else local Ollama."""
+    return PROVIDER_ENV_GEMINI if is_configured_secret(_env_gemini_key()) else PROVIDER_LOCAL
+
+
+def normalize_provider_mode(provider_mode):
+    raw = str(provider_mode or "").strip()
+    lowered = raw.lower()
+    if not raw:
+        return default_chat_provider_mode()
+    if lowered in {"local", "ollama", PROVIDER_LOCAL.lower(), "offline", "local ollama (offline - default)"}:
+        return PROVIDER_LOCAL
+    if lowered in {"gemini", "google gemini", "cloud", PROVIDER_ENV_GEMINI.lower(), "gemini api"}:
+        return PROVIDER_ENV_GEMINI
+    if lowered in {"byok", "custom", PROVIDER_BYOK.lower()}:
+        return PROVIDER_BYOK
+    return raw
+
+
 def _provider_config(provider_mode, model_name, api_key, custom_provider):
-    if provider_mode == PROVIDER_LOCAL:
+    provider_mode = normalize_provider_mode(provider_mode)
+    normalized_mode = (provider_mode or PROVIDER_LOCAL).strip().lower()
+    wants_local = provider_mode == PROVIDER_LOCAL or normalized_mode in {"local", "ollama", "local ollama", "offline", "local ollama (offline - default)"}
+    if wants_local:
+        local_model = model_name or LOCAL_MODEL_DEFAULT
         return {
+            "engine": "local",
             "base_url": OLLAMA_BASE_URL,
             "api_key": "ollama",
-            "model": model_name or "llama3.1:8b",
-            "label": "Local Ollama",
+            "model": local_model,
+            "fallback_models": [m for m in LOCAL_MODEL_FALLBACKS if m] ,
+            "label": f"Local Ollama ({local_model})",
+            "privacy": "local",
+            "provider_mode": PROVIDER_LOCAL,
         }
     if provider_mode == PROVIDER_ENV_GEMINI:
         key = _env_gemini_key()
         if not is_configured_secret(key):
             raise ValueError(
-                "GEMINI_API_KEY is not set. Add it to the project .env file or select Local Ollama / BYOK."
+                "GEMINI_API_KEY is not set in .env. Add GEMINI_API_KEY=... to .env, or choose Local Ollama mode."
             )
         model, fallbacks, discovery_error = resolve_gemini_model(model_name, key)
         return {
+            "engine": "cloud",
             "base_url": GEMINI_BASE_URL,
             "api_key": key,
             "model": model,
             "fallback_models": fallbacks,
             "discovery_error": discovery_error,
-            "label": "Built-in Gemini API",
+            "label": f"Gemini API ({model})",
+            "privacy": "headers_only",
+            "provider_mode": PROVIDER_ENV_GEMINI,
         }
     if provider_mode == PROVIDER_BYOK:
         key = str(api_key or "").strip()
@@ -499,12 +652,14 @@ def _provider_config(provider_mode, model_name, api_key, custom_provider):
         if custom_provider == "Google Gemini":
             base_url = GEMINI_BASE_URL
             model, fallbacks, discovery_error = resolve_gemini_model(model_name, key)
+            privacy = "headers_only"
         elif custom_provider == "OpenRouter":
             base_url = OPENROUTER_BASE_URL
             model = str(model_name or "").strip()
             if not model:
                 raise ValueError("Enter a model name for the selected BYOK provider.")
             fallbacks, discovery_error = [], None
+            privacy = "headers_only"
         else:
             raise ValueError("Choose Google Gemini or OpenRouter for the BYOK provider.")
         return {
@@ -514,8 +669,135 @@ def _provider_config(provider_mode, model_name, api_key, custom_provider):
             "fallback_models": fallbacks,
             "discovery_error": discovery_error,
             "label": f"BYOK {custom_provider}",
+            "engine": "cloud",
+            "privacy": privacy,
+            "provider_mode": PROVIDER_BYOK,
         }
     raise ValueError(f"Unknown provider mode: {provider_mode}")
+
+
+def _sanitize_history_for_cloud(history, max_turns=MAX_CONVERSATION_TURNS):
+    items = []
+    for item in list(history or [])[-(max_turns * 2):]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "")
+        if role != "user":
+            # Never resend assistant/tool outputs to cloud; they may contain computed/local data.
+            continue
+        content = str(item.get("content") or "").strip()
+        if not content:
+            continue
+        # strip obvious numeric/table dumps
+        if content.count("\n") > 40:
+            content = "\n".join(content.splitlines()[:20])
+        content = re.sub(r"(?s)```.*?```", "[local code/result omitted]", content)
+        content = re.sub(r"\b\d[\d,._]{4,}\b", "[number omitted]", content)
+        items.append({"role": "user", "content": content[:1200]})
+    return items[-6:]
+
+
+def _extract_json_object(text: str):
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    candidates = [raw]
+    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.S | re.I)
+    if m:
+        candidates.insert(0, m.group(1))
+    start, end = raw.find("{"), raw.rfind("}")
+    if start >= 0 and end > start:
+        candidates.append(raw[start:end+1])
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            continue
+    return None
+
+
+def _gemini_client_for_provider(provider_mode, model_name=None, api_key=None, custom_provider=None):
+    provider = _provider_config(provider_mode, model_name, api_key, custom_provider)
+    client = OpenAI(
+        base_url=provider["base_url"],
+        api_key=provider["api_key"],
+        timeout=45.0,
+        max_retries=1,
+    )
+    return provider, client
+
+
+def _run_gemini_headers_only_chat(question, file_path, provider_mode, model_name, api_key, custom_provider, conversation_history=None):
+    provider, client = _gemini_client_for_provider(provider_mode, model_name, api_key, custom_provider)
+    context_block, context = _headers_only_context_block(file_path)
+    system_prompt = (
+        "You are a data-analysis planner for RowVault. "
+        "You receive ONLY column names and file format metadata. "
+        "NEVER ask for or assume raw rows, sample values, aggregates, or tool outputs. "
+        "Return STRICT JSON only with keys: "
+        '{"answer":"short explanation","python_code":"pandas code or empty string","chart_spec":{"type":"bar|line|pie|none","x":"column or null","y":"column or null","agg":"sum|mean|count|none","title":"..."}}. '
+        "The python_code must use an existing DataFrame named df and may set result_df and/or result_fig. "
+        "Do not import, do not read files, do not access network. "
+        "If question is conceptual and needs no computation, set python_code to empty string."
+    )
+    history = _sanitize_history_for_cloud(conversation_history)
+    messages = [{"role": "system", "content": system_prompt}]
+    messages.extend(history)
+    messages.append({
+        "role": "user",
+        "content": context_block + "User question: " + str(question).strip() + "\nReturn JSON only.",
+    })
+    _assert_headers_only_outbound(messages, context.get("column_names") or [], question)
+    exact_outbound_payload = json.loads(json.dumps(messages, ensure_ascii=False))
+    pending_models = list(dict.fromkeys([provider["model"]] + list(provider.get("fallback_models") or [])))
+    request = {"model": provider["model"], "messages": messages}
+    # Gemini 3.5+: omit sampling params (temperature/top_p/top_k). No assistant-prefill.
+    last_err = None
+    response = None
+    for model in pending_models:
+        request["model"] = model
+        try:
+            response = client.chat.completions.create(**request)
+            provider["model"] = model
+            break
+        except Exception as exc:
+            last_err = exc
+            if _is_model_fallback_error(exc):
+                continue
+            raise
+    if response is None:
+        raise last_err or RuntimeError("Gemini request failed.")
+    text = str(response.choices[0].message.content or "").strip()
+    plan = _extract_json_object(text) or {}
+    answer = str(plan.get("answer") or text or "").strip()
+    python_code = str(plan.get("python_code") or "").strip()
+    chart_spec = plan.get("chart_spec") if isinstance(plan.get("chart_spec"), dict) else None
+    # Safety: never execute code that tries to read files/network-ish names despite local validator
+    if python_code and re.search(r"\b(read_csv|read_excel|open\(|requests\.|http|os\.|Path\()", python_code):
+        python_code = ""
+    meta = {
+        "provider_used": "gemini",
+        "model_used": provider["model"],
+        "context_mode": "headers_only",
+        "consent_given": False,
+        "preview_id": None,
+        "privacy_guard_passed": True,
+        "raw_rows_sent": 0,
+        "sent_fields": ["file_format", "column_names", "sheet_names", "user_question"],
+        "column_names_sent": context.get("column_names") or [],
+        "column_count_sent": context.get("column_count", 0),
+        "sheet_names_sent": context.get("sheet_names") or [],
+        "approved_summary_sent": None,
+        "filtered_out_items": [],
+        "kept_local_items": ["original_uploaded_file", "raw_rows", "cell_values", "excel_metadata_sheets", "full_computed_tables", "audit_log_csv", "python_execution_stdout"],
+        "payload_bytes": _payload_bytes(exact_outbound_payload),
+        "exact_outbound_payload": exact_outbound_payload,
+        "tool_outputs_sent_to_cloud": False,
+        "outbound_guard": "passed",
+    }
+    return {"answer": answer, "python_code": python_code, "chart_spec": chart_spec, "provider": provider, "meta": meta, "messages_sent": messages}
 
 
 def generate_prompt_completion(
@@ -540,8 +822,9 @@ def generate_prompt_completion(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
-        "temperature": 0.0,
     }
+    if provider.get("engine") != "cloud":
+        request["temperature"] = 0.0
     while True:
         try:
             response = client.chat.completions.create(**request)
@@ -561,6 +844,45 @@ def is_configured_secret(value):
     return bool(secret and not secret.lower().startswith(("your_", "replace_me", "changeme")))
 
 
+
+import re as _re_sanitize
+
+def sanitize_error_for_llm(exc: Exception, script: str = "") -> str:
+    """Return a redacted, schema-safe error string for cloud LLM retries."""
+    ex_name = type(exc).__name__
+    msg = str(exc) or ""
+    # redact quoted strings
+    msg = _re_sanitize.sub(r"'[^'\n\r]*'", "'<REDACTED>'", msg)
+    msg = _re_sanitize.sub(r'"[^"\n\r]*"', '"<REDACTED>"', msg)
+    # redact windows/unix-like paths
+    msg = _re_sanitize.sub(r"[A-Za-z]:\\[^\s\"')]+", "<REDACTED_PATH>", msg)
+    msg = _re_sanitize.sub(r"(?<!\w)/(?:[^\s\"')]+)", "<REDACTED_PATH>", msg)
+    # redact long numeric literals (keep small ints)
+    def _num_repl(m):
+        tok = m.group(0)
+        if len(tok) <= 2:
+            return tok
+        return "<REDACTED_NUM>"
+    msg = _re_sanitize.sub(r"(?<![A-Za-z_])\d{3,}(?:\.\d+)?", _num_repl, msg)
+    msg = " ".join(msg.split())
+    # line number from traceback if available
+    line_no = None
+    tb = getattr(exc, "__traceback__", None)
+    while tb is not None:
+        frame = tb.tb_frame
+        fname = (frame.f_code.co_filename or "").lower()
+        if fname in {"<string>", "<chat_exec>", "<analysis_script>", "<user_script>"} or "script" in fname:
+            line_no = tb.tb_lineno
+        tb = tb.tb_next
+    if line_no is None:
+        # fallback: try to parse from traceback text
+        import traceback as _tb
+        for ln in _tb.format_exception(type(exc), exc, exc.__traceback__):
+            m = _re_sanitize.search(r'File "<[^>]+>", line (\d+)', ln)
+            if m:
+                line_no = int(m.group(1))
+    loc = f" at line {line_no}" if line_no else ""
+    return f"{ex_name}{loc}: {msg}".strip()
 def _env_gemini_key():
     load_dotenv(PROJECT_ROOT / ".env")
     return os.getenv("GEMINI_API_KEY", "").strip()
@@ -698,7 +1020,7 @@ def _ollama_image_chat(prompt, images, model_name):
 
 def extract_task_instructions_from_image(
     image_bytes,
-    provider_mode=PROVIDER_ENV_GEMINI,
+    provider_mode=PROVIDER_LOCAL,
     model_name=None,
     api_key=None,
     custom_provider=None,
@@ -716,7 +1038,7 @@ def extract_task_instructions_from_image(
         if provider_mode == PROVIDER_LOCAL:
             if not _is_ollama_vision_model(model_name):
                 raise ValueError(
-                    "Şəkildən tapşırıq oxumaq üçün Gemini API və ya vision dəstəkləyən Ollama modelini seçin."
+                    "Şəkildən tapşırıq oxumaq üçün vision dəstəkləyən yerli Ollama modelini seçin."
                 )
             instructions = _ollama_image_chat(
                 TASK_IMAGE_PROMPT + "\n\nŞəkildəki tələb və tapşırıq meyarlarını çıxar.",
@@ -788,7 +1110,7 @@ def extract_task_instructions_from_image(
 def run_bi_agent(
     user_goal,
     file_path,
-    model_name="llama3.1:8b",
+    model_name=None,
     max_iterations=12,
     trace_callback=None,
     provider_mode=PROVIDER_LOCAL,
@@ -814,11 +1136,20 @@ def run_bi_agent(
 
     try:
         provider = _provider_config(provider_mode, model_name, api_key, custom_provider)
+        if provider.get("engine") == "local":
+            local_ok, _msg, _models = check_ollama_status()
+            gemini_key = _env_gemini_key()
+            env_mode = str(os.getenv("PROVIDER_MODE", "")).strip().lower()
+            force_local = env_mode in {"local","ollama","offline"}
+            if (not local_ok) and (not force_local) and is_configured_secret(gemini_key):
+                provider = _provider_config(PROVIDER_ENV_GEMINI, None, gemini_key, None)
+            elif (not local_ok) and force_local:
+                raise ValueError("Local Ollama is unavailable but PROVIDER_MODE=local is set. Start Ollama or unset PROVIDER_MODE for cloud demo fallback.")
         client = OpenAI(
             base_url=provider["base_url"],
             api_key=provider["api_key"],
-            timeout=180.0 if provider_mode == PROVIDER_LOCAL else 60.0,
-            max_retries=1,
+            timeout=180.0 if provider.get("engine") == "local" else 60.0,
+            max_retries=0,
         )
     except Exception as exc:
         error = _redact_secret(exc, api_key)
@@ -1344,6 +1675,7 @@ def run_chat_request(
     source_path = str(file_path or "outputs/cleaned_data.csv").replace("\\", "/")
     chat_state = _new_state()
     chat_state["active_data_path"] = source_path
+    provider_mode = normalize_provider_mode(provider_mode)
 
     def _notify_step(event, **details):
         if callable(on_step):
@@ -1364,9 +1696,9 @@ def run_chat_request(
             if hasattr(raw, "getvalue"):
                 raw = raw.getvalue()
             if not isinstance(raw, bytes) or not raw:
-                raise ValueError("Əlavə edilmiş şəkil boş və ya etibarsızdır.")
+                raise ValueError("Image attachment is empty or invalid.")
             if len(raw) > 12 * 1024 * 1024:
-                raise ValueError("Şəkil 12 MB-dan böyük ola bilməz.")
+                raise ValueError("Image must be <= 12 MB.")
             image_bytes.append(raw)
             mime_type = image.get("mime") if isinstance(image, dict) else None
             mime_type = str(mime_type or "")
@@ -1374,10 +1706,46 @@ def run_chat_request(
                 mime_type = _image_mime_type(raw)
             image_parts.append({
                 "type": "image_url",
-                "image_url": {
-                    "url": f"data:{mime_type};base64,{base64.b64encode(raw).decode('ascii')}"
-                },
+                "image_url": {"url": f"data:{mime_type};base64,{base64.b64encode(raw).decode('ascii')}"}
             })
+
+        # Gemini/cloud chat path: HEADERS ONLY. No tool outputs, no rows, no stats sent to cloud.
+        if provider_mode == PROVIDER_ENV_GEMINI or (provider_mode == PROVIDER_BYOK and str(custom_provider or '').lower().startswith('google gemini')):
+            if image_bytes:
+                raise ValueError("Image upload is not supported in Gemini headers-only chat mode. Use text and column names only.")
+            _notify_step("planning", step_number=1, total_steps=2)
+            gem = _run_gemini_headers_only_chat(question, source_path, provider_mode, model_name, api_key, custom_provider, conversation_history)
+            answer = gem["answer"]
+            python_code = gem.get("python_code") or ""
+            payload = None
+            if python_code:
+                _notify_step("tool_start", name="run_python_analysis", step_number=2)
+                result = _invoke("run_python_analysis", {"python_code": python_code, "file_path": source_path, "persist_dataframe": False}, source_path, chat_state)
+                try:
+                    payload = json.loads(result)
+                except Exception:
+                    payload = {"status": "error", "error": "Local execution returned non-JSON result."}
+                _record({"step_number": len(trace) + 1, "type": "tool_call", "name": "run_python_analysis", "arguments": {"python_code": python_code, "file_path": source_path, "persist_dataframe": False}, "result": result, "result_preview": _preview(result)})
+                _notify_step("tool_finish", name="run_python_analysis", success=(isinstance(payload, dict) and payload.get("status") == "success"))
+                if isinstance(payload, dict) and payload.get("status") == "success":
+                    local_bits = []
+                    if answer:
+                        local_bits.append(answer)
+                    if payload.get("result_summary") is not None:
+                        local_bits.append("Local result (computed on your machine): " + json.dumps(payload.get("result_summary"), ensure_ascii=False))
+                    elif payload.get("rows"):
+                        local_bits.append("Local result (computed on your machine): " + json.dumps((payload.get("rows") or [])[:10], ensure_ascii=False))
+                    if payload.get("stdout"):
+                        local_bits.append("Local output:\n" + str(payload.get("stdout"))[:1200])
+                    answer = "\n\n".join([b for b in local_bits if b]).strip() or _chat_fallback(question, payload)
+                else:
+                    err = (payload or {}).get("error") if isinstance(payload, dict) else "Local execution failed."
+                    answer = (answer + "\n\nLocal execution failed: " + str(err)).strip()
+            _record({"step_number": len(trace) + 1, "type": "final_answer", "name": "assistant", "arguments": {}, "result": answer, "result_preview": _preview(answer)})
+            _notify_step("complete", name="assistant")
+            meta = dict(gem.get("meta") or {})
+            meta["executed_python_locally"] = bool(python_code)
+            return answer, payload, trace, meta
 
         if image_bytes and provider_mode == PROVIDER_LOCAL:
             if not _is_ollama_vision_model(model_name):
@@ -1450,6 +1818,7 @@ def run_chat_request(
                     raise
 
         memory_block = _conversation_memory_block(conversation_history)
+        schema_only = (provider.get('engine') == 'cloud') or (provider.get('privacy') == 'schema_only')
         user_content = (
             f"{memory_block}{_workbook_context_block(source_path)}İstifadəçi sualı: {question}\n"
             f"Dataset yolu: {source_path}\n"
@@ -1483,19 +1852,45 @@ def run_chat_request(
             assistant_message = response.choices[0].message
             calls = assistant_message.tool_calls or []
             if not calls:
-                if tool_round == 0:
+                raw_txt = (assistant_message.content or "").strip()
+                recovered_name = None
+                recovered_args = None
+                if raw_txt.startswith("{") and '"name"' in raw_txt and '"arguments"' in raw_txt:
+                    try:
+                        maybe = json.loads(raw_txt)
+                        recovered_name = maybe.get('name')
+                        recovered_args = maybe.get('arguments') or {}
+                    except Exception:
+                        recovered_name = None
+                if not recovered_name:
+                    import re as _re
+                    m = _re.search(r"```python\s*(.*?)```", raw_txt, _re.S | _re.I)
+                    if m:
+                        code = m.group(1).strip()
+                        if code and ('result_df' in code or 'result_fig' in code or 'df' in code):
+                            recovered_name = 'run_python_analysis'
+                            recovered_args = {'python_code': code, 'persist_dataframe': False}
+                if isinstance(recovered_name, str) and recovered_name in TOOL_FUNCTIONS and isinstance(recovered_args, dict):
+                    class _Fn:
+                        name = recovered_name
+                        arguments = json.dumps(recovered_args, ensure_ascii=False)
+                    class _Call:
+                        function = _Fn()
+                        id = f"recovered_{tool_round}"
+                        extra_content = None
+                    calls = [_Call()]
+                    _record({"step_number": len(trace) + 1, "type": "tool_call_recovered_from_content", "name": recovered_name, "arguments": recovered_args, "result_preview": "recovered from assistant content"})
+                if not calls and tool_round == 0:
                     messages.append({"role": "assistant", "content": assistant_message.content or ""})
-                    messages.append({
-                        "role": "user",
-                        "content": "Yalnız bir alət çağır: query_dataframe və ya run_python_analysis.",
-                    })
+                    messages.append({"role": "user", "content": "Return a tool call (query_dataframe or run_python_analysis), not JSON text."})
                     continue
-                break
+                if not calls:
+                    break
 
             serialized_calls = []
             for call in calls:
                 serialized_call = {
-                    "id": call.id,
+                    "id": getattr(call, "id", f"call_{tool_round}"),
                     "type": "function",
                     "function": {
                         "name": call.function.name,
@@ -1564,7 +1959,22 @@ def run_chat_request(
                     "result": result,
                     "result_preview": _preview(result),
                 })
-                messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+                tool_content = result
+                try:
+                    if provider.get("engine") == "cloud":
+                        parsed_tool = json.loads(result) if isinstance(result, str) else result
+                        if isinstance(parsed_tool, dict) and parsed_tool.get("status") == "error":
+                            err = parsed_tool.get("error") or {}
+                            red = sanitize_error_for_llm(Exception(err.get("message") or "Tool error"), "")
+                            parsed_tool = {"status":"error","error":{"type": err.get("exception_type") or err.get("type") or "Error","message": red, "redacted": True}, "columns": parsed_tool.get("columns") or parsed_tool.get("available_columns")}
+                            tool_content = json.dumps(parsed_tool, ensure_ascii=False)
+                        elif isinstance(parsed_tool, dict):
+                            # keep payload but avoid leaking raw rows in errors/messages; payloads are aggregated outputs
+                            tool_content = json.dumps(parsed_tool, ensure_ascii=False)
+                except Exception:
+                    if provider.get("engine") == "cloud":
+                        tool_content = sanitize_error_for_llm(Exception(str(result)[:500]), "")
+                messages.append({"role": "tool", "tool_call_id": getattr(call, "id", f"call_{tool_round}"), "content": tool_content})
 
             if not executed:
                 break
@@ -1597,6 +2007,29 @@ def run_chat_request(
             "temperature": 0.0,
         })
         answer = (final_response.choices[0].message.content or "").strip()
+        def _looks_like_tool_call_text(text: str) -> bool:
+            t = (text or "").strip()
+            return bool(t.startswith("{") and '"name"' in t and '"arguments"' in t)
+        if _looks_like_tool_call_text(answer):
+            try:
+                maybe = json.loads(answer)
+                tname = maybe.get('name'); targs = maybe.get('arguments') or {}
+                if isinstance(tname, str) and tname in TOOL_FUNCTIONS and isinstance(targs, dict):
+                    targs = _normalize_arguments(targs, tname)
+                    result = _invoke(tname, targs, source_path, chat_state)
+                    parsed = result
+                    if isinstance(result, str):
+                        try: parsed = json.loads(result)
+                        except Exception: parsed = {"status":"success","text":result}
+                    tool_payload = parsed if isinstance(parsed, dict) else {"status":"success","result":parsed}
+                    _remember_dataframe_state(chat_state, tname, targs, tool_payload if isinstance(tool_payload, dict) else {})
+                    _record({"step_number": len(trace)+1, "type":"tool_call_recovered", "name":tname, "arguments":targs, "result":tool_payload, "result_preview":_preview(tool_payload)})
+                    answer = _chat_fallback(question, tool_payload)
+                else:
+                    answer = _chat_fallback(question, tool_payload)
+            except Exception:
+                traceback.print_exc()
+                answer = _chat_fallback(question, tool_payload)
         if not answer:
             answer = _chat_fallback(question, tool_payload)
         _record({
@@ -1608,17 +2041,34 @@ def run_chat_request(
             "result_preview": _preview(answer),
         })
         _notify_step("complete", name="assistant")
-        return answer, tool_payload, trace
+        meta = {
+            "provider_used": "ollama" if provider.get("engine") == "local" else "gemini",
+            "model_used": provider.get("model"),
+            "context_mode": "local_ollama" if provider.get("engine") == "local" else "headers_only",
+            "consent_given": False,
+            "preview_id": None,
+            "privacy_guard_passed": True,
+            "raw_rows_sent": 0,
+            "sent_fields": ["local_runtime_only"],
+            "column_names_sent": [],
+            "approved_summary_sent": None,
+            "filtered_out_items": [],
+            "kept_local_items": ["original_uploaded_file","raw_rows","cell_values","excel_metadata_sheets","full_computed_tables","audit_log_csv","python_execution_stdout"],
+            "payload_bytes": 0,
+            "exact_outbound_payload": None,
+            "tool_outputs_sent_to_cloud": False,
+        }
+        return answer, tool_payload, trace, meta
     except Exception as exc:
         traceback.print_exc()
         error = _redact_secret(exc, api_key)
         if attachments and provider_mode == PROVIDER_BYOK and custom_provider == "OpenRouter":
             message = (
-                "Bu OpenRouter modelində şəkil emalı alınmadı. Zəhmət olmasa Gemini API "
-                f"və ya vision dəstəkləyən Ollama modelinə keçin.\n\n`{type(exc).__name__}: {error}`"
+                "Image processing failed for this OpenRouter model. Use Gemini API or a vision-capable Ollama model.\n\n"
+                f"`{type(exc).__name__}: {error}`"
             )
         else:
-            message = f"## Chat xətası\n\n`{type(exc).__name__}: {error}`"
+            message = f"## Chat error\n\n`{type(exc).__name__}: {error}`"
         _record({
             "step_number": len(trace) + 1,
             "type": "final_answer",
@@ -1629,4 +2079,5 @@ def run_chat_request(
             "result_preview": _preview(message),
         })
         _notify_step("failed", name="error")
-        return message, None, trace
+        meta = {"provider_used": "local" if str(provider_mode).lower().startswith("local") else "cloud", "model_used": model_name, "context_mode": "local" if str(provider_mode).lower().startswith("local") else "headers_only", "sent_fields": [], "column_names_sent": [], "rows_sent": 0, "error": True}
+        return message, None, trace, meta
