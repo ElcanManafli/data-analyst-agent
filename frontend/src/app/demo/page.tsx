@@ -533,6 +533,7 @@ export default function DemoPage() {
       report: ["executive_report.md", reports, "text/markdown;charset=utf-8"],
       pipeline: ["rowvault_pipeline.py", proposedScript.replace('pd.read_csv("Retail Operations.csv")', `${dataset.fileName.endsWith(".xlsx") ? "pd.read_excel" : dataset.fileName.endsWith(".json") ? "pd.read_json" : "pd.read_csv"}("${dataset.fileName}")`), "text/x-python;charset=utf-8"],
     } as const;
+    if (kind === "xlsx") return;
     const [filename, content, type] = files[kind];
     downloadFile(filename, content, type);
   }
