@@ -4,11 +4,13 @@ import io
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 from uuid import uuid4
 import re
 import shutil
+import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,8 +20,18 @@ import pandas as pd
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, Response
 from pydantic import BaseModel, Field
+from backend.workflows import Workflow, run_workflow
+from backend.storage import remove_upload, expire, atomic_json, run_directories
+from backend.access import Access, workspace, principal
+from starlette.concurrency import run_in_threadpool
+from backend.progress import operation, status, checkpoint
+from backend.reports import export_report, workbook
+
+_APP_ROOT = Path(__file__).resolve().parent.parent
+if str(_APP_ROOT) not in sys.path:
+    sys.path.insert(0, str(_APP_ROOT))
 
 from agent import (
     LOCAL_MODEL_DEFAULT,
@@ -30,11 +42,12 @@ from agent import (
     default_chat_provider_mode,
     is_configured_secret,
     normalize_provider_mode,
-    run_chat_request,
+    _is_simple_conversational_message,
+
     _env_gemini_key,
 )
 from obsidian_agent import build_obsidian_markdown, save_report_via_mcp
-from tools import (
+from backend.tools import (
     ANALYSIS_STATE_PATH,
     AUDIT_LOG_PATH,
     AUDIT_VERIFICATION_PATH,
@@ -44,9 +57,15 @@ from tools import (
     OUTPUT_DIR,
     PROJECT_ROOT,
     REPORT_PATH,
+    _date_columns,
+    _is_missing_like,
+    _normalize_date,
+    _numeric_columns,
+    _numeric_value,
     _read_dataframe,
     _resolve_columns,
     analyze_kpis_and_anomalies,
+    export_excel_report,
     generate_bi_outputs,
     get_dataframe_columns,
     profile_and_clean_data,
@@ -252,7 +271,7 @@ def _build_summary_preview(file_path: str, user_question: str = "", max_items: i
     return preview
 
 def _privacy_audit_base(*, provider_used: str, model_used: str | None, context_mode: str, consent_given: bool, preview_id: str | None, privacy_guard_passed: bool, raw_rows_sent: int, sent_fields: list[str], column_names_sent: list[str], approved_summary_sent: list[dict[str, Any]] | None, filtered_out_items: list[dict[str, Any]], kept_local_items: list[str], exact_outbound_payload: Any) -> dict[str, Any]:
-    payload = exact_outbound_payload if isinstance(exact_outbound_payload, list) else None
+    payload = exact_outbound_payload if isinstance(exact_outbound_payload, dict) else None
     return {
         "request_id": uuid4().hex,
         "timestamp": _now_iso(),
@@ -275,7 +294,7 @@ def _privacy_audit_base(*, provider_used: str, model_used: str | None, context_m
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Autonomous BI Agent API", version="1.0.0")
+app = FastAPI(title="RowVault Data Quality API", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -284,11 +303,17 @@ app.add_middleware(
         "http://localhost:3001",
         "http://127.0.0.1:3001",
     ],
-    allow_origin_regex=r"https://.*\\.vercel\\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.add_middleware(Access)
+
+
+def output_root():
+    return workspace.get() or OUTPUT_DIR
+
 
 UPLOAD_DIR = OUTPUT_DIR / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -325,6 +350,7 @@ SAMPLE_DATASETS = [
 
 
 class AnalyzeRequest(BaseModel):
+    job_id: str | None = Field(None, max_length=64)
     file_path: str = Field(..., description="Absolute or project-relative dataset path")
     instructions: str = Field(
         default=(
@@ -349,8 +375,17 @@ class GridRowsRequest(BaseModel):
     sort_direction: str = "asc"
 
 
+class WorkflowRequest(BaseModel):
+    job_id: str | None = Field(None, max_length=64)
+    files: list[str]
+    workflow: Workflow
+
+
 class ChatRequest(BaseModel):
-    message: str
+    reconciliation: WorkflowRequest | None = None
+    message: str = Field(min_length=1, max_length=8000)
+    approval: str | None = None
+    offline: bool = False
     file_path: str | None = None
     history: list[dict[str, Any]] = Field(default_factory=list)
     provider_mode: str | None = None
@@ -402,38 +437,54 @@ def _safe_path(file_path: str) -> Path:
         path = (PROJECT_ROOT / path).resolve()
     else:
         path = path.resolve()
-    if PROJECT_ROOT not in path.parents and path != PROJECT_ROOT:
-        allowed_roots = [(PROJECT_ROOT / "data").resolve(), OUTPUT_DIR.resolve(), UPLOAD_DIR.resolve()]
-        if not any(root == path or root in path.parents for root in allowed_roots):
-            raise HTTPException(status_code=400, detail="Path is outside allowed project directories.")
-    if not path.exists():
+    roots = [output_root().resolve()]
+    if workspace.get():
+        if path in {(PROJECT_ROOT / item["path"]).resolve() for item in SAMPLE_DATASETS}:
+            roots.append((PROJECT_ROOT / "data").resolve())
+    else:
+        roots.append((PROJECT_ROOT / "data").resolve())
+    if path.suffix.lower() not in {".csv", ".xlsx", ".xls"} or not any(root in path.parents for root in roots):
+        raise HTTPException(status_code=400, detail="Select a sample, upload or cleaned dataset.")
+    if not path.is_file():
         raise HTTPException(status_code=404, detail=f"File not found: {path.name}")
     return path
 
 
 def _dataset_meta(path: Path) -> dict[str, Any]:
     frame, resolved = _read_dataframe(str(path))
+    numeric_cols = set(_numeric_columns(frame))
+    date_cols = set(_date_columns(frame))
     columns = []
     for column in frame.columns:
         series = frame[column]
         dtype = str(series.dtype)
-        kind = "number" if pd.api.types.is_numeric_dtype(series.dtype) else "date" if pd.api.types.is_datetime64_any_dtype(series.dtype) else "category" if series.nunique(dropna=True) <= max(20, len(frame) * 0.2) else "text"
+        if column in numeric_cols:
+            kind = "number"
+        elif column in date_cols:
+            kind = "date"
+        elif series.nunique(dropna=True) <= max(20, len(frame) * 0.2):
+            kind = "category"
+        else:
+            kind = "text"
+        non_missing = series[~series.map(_is_missing_like)]
         columns.append({
             "name": str(column),
             "dtype": dtype,
             "kind": kind,
-            "missing": int(series.isna().sum()),
-            "unique": int(series.nunique(dropna=True)),
-            "sample": None if series.dropna().empty else str(series.dropna().iloc[0])[:80],
+            "missing": int(series.map(_is_missing_like).sum()),
+            "unique": int(non_missing.nunique(dropna=True)),
+            "sample": None if non_missing.empty else str(non_missing.iloc[0])[:80],
         })
     preview = frame.head(25).copy().where(pd.notnull(frame.head(25)), None)
     return {
+        "dataset_id": frame.attrs.get("source_sha256"),
         "file_name": resolved.name,
         "file_path": str(resolved),
         "rows": int(len(frame)),
         "columns": int(len(frame.columns)),
+        "column_names": [str(column) for column in frame.columns],
         "column_profiles": columns,
-        "preview_rows": preview.to_dict(orient="records"),
+        "preview_rows": json.loads(preview.to_json(orient="records", date_format="iso")),
         "size_bytes": resolved.stat().st_size,
         "updated_at": datetime.fromtimestamp(resolved.stat().st_mtime, tz=timezone.utc).isoformat(),
     }
@@ -492,8 +543,9 @@ def _numeric(value: Any) -> float | None:
     try:
         if value is None or (isinstance(value, float) and pd.isna(value)):
             return None
-        return float(value)
-    except Exception:
+        result = float(value)
+        return result if math.isfinite(result) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -501,19 +553,22 @@ def _build_cleaning_diff(verification: dict[str, Any], audit_log: list[dict[str,
     changes_by_column: dict[str, int] = {}
     flag_counts: dict[str, int] = {}
     for entry in audit_log:
-        column = str(entry.get("column") or "row")
+        column = str(entry.get("column") or entry.get("issue") or "row")
         action = str(entry.get("action") or "")
-        if action and action != "ROW_KEPT":
-            changes_by_column[column] = changes_by_column.get(column, 0) + 1
-        for flag in str(entry.get("audit_flag") or "").split("|"):
+        rows_affected = entry.get("rows_affected")
+        increment = int(rows_affected) if str(rows_affected or "").isdigit() else 1
+        if action and action not in {"ROW_KEPT", "no_changes"}:
+            changes_by_column[column] = changes_by_column.get(column, 0) + increment
+        flag_value = entry.get("issue_flag") or entry.get("audit_flag") or ""
+        for flag in str(flag_value).split("|"):
             flag = flag.strip()
             if flag and flag != "CLEAN":
-                flag_counts[flag] = flag_counts.get(flag, 0) + 1
+                flag_counts[flag] = flag_counts.get(flag, 0) + increment
     top_columns = [
         {"column": name, "changes": count}
         for name, count in sorted(changes_by_column.items(), key=lambda item: (-item[1], item[0]))[:8]
     ]
-    rows_after = int(verification.get("rows_after") or before_rows or 0)
+    rows_after = int(verification.get("rows_after", before_rows))
     rows_before = int(verification.get("rows_before") or before_rows or 0)
     return {
         "rows_before": rows_before,
@@ -554,7 +609,7 @@ def _series_payload(frame: pd.DataFrame, max_points: int = 24) -> list[dict[str,
 
 def _completeness(frame: pd.DataFrame) -> float:
     total = int(frame.size) or 1
-    missing = int(frame.isna().sum().sum())
+    missing = int(frame.apply(lambda column: column.map(_is_missing_like)).sum().sum())
     return round(((total - missing) / total) * 100, 2)
 
 
@@ -563,7 +618,7 @@ def _kpis(frame_before: pd.DataFrame, cleaned: pd.DataFrame, analysis: dict[str,
     numeric_cols = resolved.get("numeric_columns") or []
     metric_col = resolved.get("revenue") or (numeric_cols[0] if numeric_cols else None)
     metric_total = None
-    if metric_col and metric_col in cleaned.columns:
+    if metric_col and metric_col in cleaned.columns and not analysis.get("mixed_currencies"):
         metric_total = pd.to_numeric(cleaned[metric_col], errors="coerce").sum()
     anomalies_obj = analysis.get("anomalies")
     if isinstance(anomalies_obj, dict):
@@ -576,7 +631,7 @@ def _kpis(frame_before: pd.DataFrame, cleaned: pd.DataFrame, analysis: dict[str,
     after_comp = _completeness(cleaned)
     rows_before = int(verification.get("rows_before") or len(frame_before))
     rows_after = int(verification.get("rows_after") or len(cleaned))
-    return [
+    cards = [
         {
             "label": "Total records",
             "value": rows_after,
@@ -591,21 +646,23 @@ def _kpis(frame_before: pd.DataFrame, cleaned: pd.DataFrame, analysis: dict[str,
             "delta": f"{after_comp - before_comp:+.1f} pts",
             "tone": "positive" if after_comp >= before_comp else "warning",
         },
-        {
-            "label": metric_col or "Key metric",
-            "value": round(float(metric_total), 2) if metric_total is not None and not pd.isna(metric_total) else 0,
-            "display": f"{float(metric_total):,.2f}" if metric_total is not None and not pd.isna(metric_total) else "N/A",
+    ]
+    if metric_col and metric_total is not None and not pd.isna(metric_total):
+        cards.append({
+            "label": metric_col,
+            "value": round(float(metric_total), 2),
+            "display": f"{float(metric_total):,.2f}",
             "delta": "profiled from cleaned data",
             "tone": "positive",
-        },
-        {
-            "label": "Anomalies detected",
-            "value": anomalies,
-            "display": str(anomalies),
-            "delta": "flagged for review",
-            "tone": "negative" if anomalies > 0 else "positive",
-        },
-    ]
+        })
+    cards.append({
+        "label": "Anomalies detected",
+        "value": anomalies,
+        "display": str(anomalies),
+        "delta": "flagged for review",
+        "tone": "negative" if anomalies > 0 else "positive",
+    })
+    return cards
 
 
 def _chart_payload(charts: dict[str, Any], cleaned: pd.DataFrame) -> dict[str, Any]:
@@ -621,16 +678,27 @@ def _chart_payload(charts: dict[str, Any], cleaned: pd.DataFrame) -> dict[str, A
         x = trace.get("x") or []
         y = trace.get("y") or []
         points = []
-        for label, value in list(zip(x, y))[:30]:
-            num = _numeric(value)
+        horizontal = str(trace.get("orientation") or "") == "h"
+        for label, value in list(zip(x, y))[:60]:
+            if horizontal:
+                num = _numeric(label)
+                text = str(value)
+            else:
+                num = _numeric(value)
+                text = str(label)
             if num is None:
                 continue
-            points.append({"label": str(label), "value": num})
+            points.append({"label": text, "value": num})
         if points:
+            trace_type = str(trace.get("type") or "bar")
+            mode = str(trace.get("mode") or "")
+            kind = "line" if trace_type == "scatter" and "lines" in mode else ("scatter" if trace_type == "scatter" else trace_type)
+            layout_title = (fig.get("layout") or {}).get("title")
+            title = layout_title.get("text") if isinstance(layout_title, dict) else str(layout_title or "")
             simplified[name] = {
-                "title": ((fig.get("layout") or {}).get("title") or {}).get("text") or name.replace("_", " ").title(),
+                "title": title or name.replace("_", " ").title(),
                 "points": points,
-                "kind": trace.get("type") or "bar",
+                "kind": kind,
             }
     if not simplified:
         points = _series_payload(cleaned)
@@ -648,27 +716,19 @@ def _report_markdown() -> str | None:
         return None
 
 
-def _analysis_response(source_path: Path, before: pd.DataFrame) -> dict[str, Any]:
-    verification = _json_load(AUDIT_VERIFICATION_PATH, {})
-    charts = _json_load(CHARTS_PATH, {})
-    analysis = {}
-    cleaned, _ = _read_dataframe(str(DEFAULT_CLEANED))
-    analysis_result = json.loads(analyze_kpis_and_anomalies(str(DEFAULT_CLEANED)))
-    if isinstance(analysis_result, dict):
-        analysis = analysis_result
-    audit_log: list[dict[str, Any]] = []
-    if AUDIT_LOG_PATH.exists():
-        try:
-            audit_log = pd.read_csv(AUDIT_LOG_PATH).fillna("").to_dict(orient="records")
-        except Exception:
-            audit_log = []
+def _analysis_response(source_path, before, cleaned, analysis, audit_log, charts, folder, report_md, mixed):
+    verification = {"rows_before": len(before), "rows_after": len(cleaned)}
+    DEFAULT_CLEANED = folder / "cleaned_data.csv"
+    AUDIT_LOG_PATH = folder / "audit_log.csv"
+    REPORT_PATH = folder / "summary.md"
+    EXCEL_REPORT_PATH = folder / "report.xlsx"
+    CHARTS_PATH = folder / "charts.json"
     cleaning_diff = _build_cleaning_diff(verification if isinstance(verification, dict) else {}, audit_log, len(before))
     cleaning_diff["completeness_before_pct"] = _completeness(before)
     cleaning_diff["completeness_after_pct"] = _completeness(cleaned)
     cleaning_diff["audit_preview"] = audit_log[:12]
-    cleaning_diff["audit_entries"] = audit_log[:200]
+    cleaning_diff["audit_entries"] = audit_log
     preview = cleaned.head(25).copy().where(pd.notnull(cleaned.head(25)), None)
-    report_md = _report_markdown()
     numeric_metrics = analysis.get("numeric_metrics") or {}
     for metric in numeric_metrics.values():
         if isinstance(metric, dict):
@@ -682,7 +742,8 @@ def _analysis_response(source_path: Path, before: pd.DataFrame) -> dict[str, Any
             "file_path": str(DEFAULT_CLEANED),
             "rows": int(len(cleaned)),
             "columns": int(len(cleaned.columns)),
-            "preview_rows": preview.to_dict(orient="records"),
+            "column_names": [str(column) for column in cleaned.columns],
+            "preview_rows": json.loads(preview.to_json(orient="records", date_format="iso")),
         },
         "kpis": _kpis(before, cleaned, analysis, verification if isinstance(verification, dict) else {}),
         "summary": {
@@ -695,12 +756,13 @@ def _analysis_response(source_path: Path, before: pd.DataFrame) -> dict[str, Any
             },
         },
         "cleaning": cleaning_diff,
-        "anomalies": (analysis.get("anomalies") or {}),
-        "charts": _chart_payload(charts if isinstance(charts, dict) else {}, cleaned),
+        "anomalies": analysis.get("anomalies") if isinstance(analysis.get("anomalies"), list) else [],
+        "anomaly_count": len(analysis.get("anomalies") or []) if isinstance(analysis.get("anomalies"), list) else 0,
+        "charts": {} if mixed else _chart_payload(charts, cleaned),
         "report": {
             "markdown": report_md,
             "report_path": str(REPORT_PATH) if REPORT_PATH.exists() else None,
-            "excel_path": str(EXCEL_REPORT_PATH) if EXCEL_REPORT_PATH.exists() else None,
+            "excel_path": str(EXCEL_REPORT_PATH),
         },
         "artifacts": {
             "cleaned_csv": str(DEFAULT_CLEANED),
@@ -710,7 +772,7 @@ def _analysis_response(source_path: Path, before: pd.DataFrame) -> dict[str, Any
         },
         "trace": [
             {"step": 1, "label": "Schema scan", "status": "done", "detail": "Profiled columns and types"},
-            {"step": 2, "label": "Cleaning messy rows", "status": "done", "detail": "Standardized values and preserved rows"},
+            {"step": 2, "label": "Cleaning messy rows", "status": "done", "detail": "Applied local cleaning policy"},
             {"step": 3, "label": "Anomaly detection", "status": "done", "detail": "Flagged outliers and risky records"},
             {"step": 4, "label": "Generating insights", "status": "done", "detail": "Built KPIs, charts, and report"},
         ],
@@ -721,19 +783,23 @@ def _analysis_response(source_path: Path, before: pd.DataFrame) -> dict[str, Any
 def _inspect_dataset(source: Path) -> dict[str, Any]:
     frame, resolved = _read_dataframe(str(source))
     issues: list[dict[str, Any]] = []
-    total_missing = int(frame.isna().sum().sum())
+    missing_by_col = {
+        str(column): int(frame[column].map(_is_missing_like).sum())
+        for column in frame.columns
+    }
+    total_missing = int(sum(missing_by_col.values()))
     dup_count = int(frame.duplicated().sum())
     if dup_count > 0:
         issues.append({
             "id": "duplicates",
             "title": "Duplicate rows",
-            "description": f"Flag {dup_count} exact duplicate rows for review while preserving every source row.",
+            "description": f"Remove {dup_count} exact duplicate rows from the cleaned copy.",
             "affected_rows": dup_count,
-            "recommended_action": "flag_duplicates",
+            "recommended_action": "remove_exact_duplicates",
             "default_enabled": True,
         })
     if total_missing > 0:
-        missing_cols = {col: int(frame[col].isna().sum()) for col in frame.columns if int(frame[col].isna().sum()) > 0}
+        missing_cols = {col: count for col, count in missing_by_col.items() if count > 0}
         top = sorted(missing_cols.items(), key=lambda x: -x[1])[:3]
         detail = ", ".join([f"{k}: {v}" for k, v in top])
         issues.append({
@@ -744,36 +810,60 @@ def _inspect_dataset(source: Path) -> dict[str, Any]:
             "recommended_action": "impute_missing",
             "default_enabled": True,
         })
-    # mixed/currency/format anomalies (string columns containing currency or numeric-like strings)
     mixed_cols = []
     for col in frame.columns:
-        if frame[col].dtype == object:
-            sample = frame[col].dropna().astype(str).head(30).tolist()
-            if any(any(sym in v for sym in ["$", "€", "₼", "£"]) or "%" in v for v in sample):
-                mixed_cols.append(col)
-    if mixed_cols:
+        sample = frame[col].dropna().astype(str).head(40).tolist()
+        if any(any(sym in v for sym in ["$", "€", "₼", "£"]) or "%" in v for v in sample):
+            mixed_cols.append(str(col))
+    date_cols = [str(col) for col in _date_columns(frame)]
+    non_iso_dates = []
+    for col in date_cols:
+        values = frame[col].tolist()
+        if any(
+            not _is_missing_like(value)
+            and _normalize_date(value) is not None
+            and str(value) != _normalize_date(value)
+            for value in values
+        ):
+            non_iso_dates.append(col)
+    if mixed_cols or non_iso_dates:
+        parts = []
+        if mixed_cols:
+            parts.append(f"numeric/currency/percent strings in: {', '.join(mixed_cols[:5])}")
+        if non_iso_dates:
+            parts.append(f"mixed date formats in: {', '.join(non_iso_dates[:5])}")
         issues.append({
             "id": "format_normalization",
-            "title": "Formatting / currency anomalies",
-            "description": f"Normalize numeric/currency/percent strings in: {', '.join(mixed_cols[:5])}.",
+            "title": "Formatting / date / currency anomalies",
+            "description": "Normalize " + "; ".join(parts) + ".",
             "affected_rows": int(len(frame)),
             "recommended_action": "normalize_formats",
             "default_enabled": True,
         })
-    # outliers via simple numeric z-score
     outlier_rows = 0
-    num_cols = frame.select_dtypes(include=["number"]).columns.tolist()
-    for col in num_cols:
-        series = pd.to_numeric(frame[col], errors="coerce")
-        std = series.std(ddof=0)
+    outlier_cells = 0
+    for col in _numeric_columns(frame, exclude=date_cols):
+        series = pd.to_numeric(frame[col].map(_numeric_value), errors="coerce")
+        valid = series.dropna()
+        if len(valid) < 4:
+            continue
+        std = valid.std(ddof=0)
+        q1, q3 = valid.quantile(0.25), valid.quantile(0.75)
+        iqr = q3 - q1
+        mask = pd.Series(False, index=frame.index)
         if std and std > 0:
-            z = ((series - series.mean()) / std).abs()
-            outlier_rows = max(outlier_rows, int((z > 3).sum()))
+            mask = mask | (((series - valid.mean()) / std).abs() > 2.5)
+        if iqr and iqr > 0:
+            mask = mask | (series > q3 + 1.5 * iqr) | (series < q1 - 1.5 * iqr)
+        count = int(mask.fillna(False).sum())
+        if count:
+            outlier_cells += count
+            outlier_rows = max(outlier_rows, count)
     if outlier_rows > 0:
         issues.append({
             "id": "outliers",
             "title": "Outlier values",
-            "description": f"Flag {outlier_rows} potential outlier rows (z-score > 3) for review; values are preserved.",
+            "description": f"Flag {outlier_cells} potential outlier cells (z-score / IQR) for review; values are preserved.",
             "affected_rows": outlier_rows,
             "recommended_action": "flag_outliers",
             "default_enabled": True,
@@ -788,43 +878,7 @@ def _inspect_dataset(source: Path) -> dict[str, Any]:
             "default_enabled": True,
         })
 
-    script = f"""import pandas as pd
-
-# RowVault reproducible cleaning script
-# Source: {resolved.name}
-
-df = pd.read_csv(r\"{resolved}\") if r\"{resolved}\".lower().endswith('.csv') else pd.read_excel(r\"{resolved}\")
-before_rows = len(df)
-
-# 1) Flag exact duplicate rows without dropping source records
-df['__duplicate_flag__'] = df.duplicated(keep='first')
-
-# 2) Normalize currency/percent strings
-for col in df.select_dtypes(include=['object']).columns:
-    df[col] = df[col].astype(str).str.replace(r'[\\$,€£₼%]', '', regex=True).str.strip()
-    df[col] = df[col].replace({{'': pd.NA, 'nan': pd.NA, 'None': pd.NA}})
-
-# 3) Impute missing values (median for numeric, mode for others)
-for col in df.columns:
-    if pd.api.types.is_numeric_dtype(df[col]):
-        if df[col].isna().any():
-            df[col] = df[col].fillna(df[col].median())
-    else:
-        if df[col].isna().any():
-            mode = df[col].mode(dropna=True)
-            df[col] = df[col].fillna(mode.iloc[0] if not mode.empty else \"Unknown\")
-
-# 4) Flag outliers (z-score > 3) as an audit column (values preserved)
-df['__outlier_flag__'] = False
-for col in df.select_dtypes(include=['number']).columns:
-    series = pd.to_numeric(df[col], errors='coerce')
-    std = series.std(ddof=0)
-    if std and std > 0:
-        df.loc[((series - series.mean()) / std).abs() > 3, '__outlier_flag__'] = True
-
-df.to_csv('cleaned_output.csv', index=False)
-print({{'rows_before': before_rows, 'rows_after': len(df), 'outliers_flagged': int(df['__outlier_flag__'].sum())}})
-"""
+    script = _executed_cleaning_script(source)
     return {
         "status": "success",
         "source": {"file_name": resolved.name, "file_path": str(resolved)},
@@ -858,6 +912,10 @@ def get_sample(sample_id: str) -> dict[str, Any]:
 def get_dataset_rows(request: GridRowsRequest) -> dict[str, Any]:
     path = _safe_path(request.file_path)
     frame, _ = _read_dataframe(str(path))
+    resolved = _resolve_columns(frame)
+    for column in resolved.get("numeric_columns", []):
+        if column in frame.columns:
+            frame[column] = pd.to_numeric(frame[column].map(_numeric_value), errors="coerce")
     if request.search.strip():
         query = request.search.strip()[:200]
         matches = frame.astype("string").apply(lambda column: column.str.contains(query, case=False, regex=False, na=False))
@@ -868,7 +926,14 @@ def get_dataset_rows(request: GridRowsRequest) -> dict[str, Any]:
         frame = frame.sort_values(request.sort_column, ascending=ascending, na_position="last", kind="stable")
     start = request.offset
     subset = frame.iloc[start : start + request.limit]
+    lineage = path.parent / "lineage.csv"
+    source_indices = subset.index
+    dataset_id = frame.attrs.get("source_sha256", "")
+    if path.name == "cleaned_data.csv" and lineage.is_file():
+        source_indices = pd.read_csv(lineage)["source_row"].iloc[subset.index].to_numpy() - 2
+        dataset_id = _json_load(path.parent / "audit.json", {}).get("operation", {}).get("dataset_id", dataset_id)
     return {
+        "row_ids": [f"{dataset_id}:{i+2}" for i in source_indices],
         "rows": json.loads(subset.to_json(orient="records", date_format="iso")),
         "indices": [int(index) for index in subset.index.tolist()],
         "total": total,
@@ -877,56 +942,122 @@ def get_dataset_rows(request: GridRowsRequest) -> dict[str, Any]:
 
 @app.post("/api/upload")
 async def upload_dataset(file: UploadFile = File(...)) -> dict[str, Any]:
+    expire(output_root(), int(os.getenv("ROWVAULT_RETENTION_HOURS", "0")))
     suffix = Path(file.filename or "upload.csv").suffix.lower()
     if suffix not in {".csv", ".xlsx", ".xls"}:
         raise HTTPException(status_code=400, detail="Only CSV/XLSX/XLS files are supported.")
-    target = UPLOAD_DIR / f"{uuid.uuid4().hex[:10]}_{Path(file.filename).name}"
-    content = await file.read()
-    target.write_bytes(content)
-    return {"status": "success", "dataset": _dataset_meta(target)}
+    return await run_in_threadpool(_store_upload, file, suffix)
+
+
+def _store_upload(file, suffix):
+    import codecs
+    directory = output_root() / "uploads"
+    directory.mkdir(parents=True, exist_ok=True)
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(file.filename).name)[-130:]
+    staging = directory / f".{uuid.uuid4().hex}.pending{suffix}"
+    warning = None
+    limit = 64 if workspace.get() else 512
+    decoder = codecs.getincrementaldecoder("utf-8-sig")()
+    digest = hashlib.sha256()
+    try:
+        with staging.open("xb") as handle:
+            while block := file.file.read(1024 * 1024):
+                if handle.tell() + len(block) > limit * 1024**2:
+                    raise HTTPException(413, f"File exceeds {limit} MiB.")
+                if suffix == ".csv":
+                    if b"\0" in block:
+                        raise ValueError("Unsupported encoding")
+                    try:
+                        if not warning:
+                            decoder.decode(block)
+                    except UnicodeDecodeError:
+                        warning = "Read as Latin-1. Check accented characters or save as UTF-8 CSV."
+                digest.update(block)
+                handle.write(block)
+            handle.flush()
+            os.fsync(handle.fileno())
+        target = directory / f"{digest.hexdigest()[:10]}_{name}"
+        if target.is_file() and not target.is_symlink():
+            os.utime(target, None)
+            dataset = _dataset_meta(target)
+            dataset.update(file_name=target.name, file_path=str(target))
+            return {"status": "success", "dataset": dataset, "warning": warning}
+        dataset = _dataset_meta(staging)
+        staging.rename(target)
+        dataset.update(file_name=target.name, file_path=str(target))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(422, "Cannot read this file. Check the header and data rows, or save as UTF-8 CSV or XLSX.") from exc
+    finally:
+        staging.unlink(missing_ok=True)
+    return {"status": "success", "dataset": dataset, "warning": warning}
 
 
 def _executed_cleaning_script(source: Path, selected_issue_ids: list[str] | None = None, skip_cleaning: bool = False, apply_defaults: bool = True) -> str:
-    selected = set(selected_issue_ids or [])
-    def enabled(key: str) -> bool:
-        return (apply_defaults and not selected) or key in selected
-    lines = [
-        "import pandas as pd",
-        "",
-        "# RowVault reproducible cleaning script",
-        f"# Source: {source.name}",
-        f"df = pd.read_csv(r\"{source}\") if r\"{source}\".lower().endswith('.csv') else pd.read_excel(r\"{source}\")",
-        "before_rows = len(df)",
-    ]
-    if skip_cleaning:
-        lines += ["# Cleaning skipped by user (raw analysis).", "df.to_csv('cleaned_output.csv', index=False)", "print({'rows_before': before_rows, 'rows_after': len(df), 'mode': 'raw'})"]
-        return "\n".join(lines)
-    if enabled('duplicates'):
-        lines += ["", "# Flag exact duplicate rows while preserving source records", "df['__duplicate_flag__'] = df.duplicated(keep='first')"]
-    if enabled('format_normalization'):
-        lines += ["", "# Normalize currency/percent strings", "for col in df.select_dtypes(include=['object']).columns:",
-                  "    s = df[col].astype(str).str.replace(r'[\\$,€£₼%]', '', regex=True).str.strip()",
-                  "    df[col] = s.replace({'': pd.NA, 'nan': pd.NA, 'None': pd.NA})"]
-    if enabled('missing_values'):
-        lines += ["", "# Impute missing values (median numeric, mode categorical)",
-                  "for col in df.columns:",
-                  "    if pd.api.types.is_numeric_dtype(df[col]):",
-                  "        if df[col].isna().any():",
-                  "            df[col] = df[col].fillna(df[col].median())",
-                  "    else:",
-                  "        if df[col].isna().any():",
-                  "            mode = df[col].mode(dropna=True)",
-                  "            df[col] = df[col].fillna(mode.iloc[0] if not mode.empty else 'Unknown')"]
-    if enabled('outliers'):
-        lines += ["", "# Flag outliers (z-score > 3) - values preserved",
-                  "df['__outlier_flag__'] = False",
-                  "for col in df.select_dtypes(include=['number']).columns:",
-                  "    series = pd.to_numeric(df[col], errors='coerce')",
-                  "    std = series.std(ddof=0)",
-                  "    if std and std > 0:",
-                  "        df.loc[((series - series.mean()) / std).abs() > 3, '__outlier_flag__'] = True"]
-    lines += ["", "df.to_csv('cleaned_output.csv', index=False)", "print({'rows_before': before_rows, 'rows_after': len(df)})"]
-    return "\n".join(lines)
+    # Keep the downloadable script aligned with the exact local implementation.
+    return "\n".join([
+        "from backend.main import AnalyzeRequest, analyze",
+        f"request = AnalyzeRequest(file_path={str(source)!r}, skip_cleaning={skip_cleaning!r})",
+        "if __name__ == '__main__':",
+        "    print(analyze(request)['cleaned']['file_path'])",
+    ])
+
+
+class RestoreRequest(InspectRequest):
+    version: str | None = None
+
+
+def head_file(source):
+    return output_root() / "heads" / (hashlib.sha256(str(source).encode()).hexdigest() + ".json")
+
+
+def save_head(source, version):
+    atomic_json(head_file(source), {"version": version})
+
+
+def versions(source):
+    for folder in run_directories(output_root()):
+        item = folder / "version.json"
+        if item.is_file() and (folder / "cleaned_data.csv").is_file() and _json_load(folder / "sources.json", []) == [str(source)]:
+            yield {"version": folder.name, "time": item.stat().st_mtime}
+
+
+@app.get("/api/datasets/history")
+def history():
+    uploads = output_root() / "uploads"
+    sources = sorted((f for f in uploads.glob("*") if f.is_file() and not f.is_symlink()
+                      and re.fullmatch(r"[a-f0-9]{10}_.+\.(csv|xlsx|xls)", f.name, re.I)),
+                     key=lambda f: (f.stat().st_mtime, f.name), reverse=True)
+    seen = set()
+    items = []
+    for source in sources:
+        name = source.name[11:]
+        if name in seen:
+            continue
+        seen.add(name)
+        items.append({"file_path": str(source), "name": name})
+    return {"principal": principal.get(), "items": items}
+
+
+@app.post("/api/datasets/open")
+def open_dataset(request: InspectRequest):
+    source = _safe_path(request.file_path)
+    items = sorted(versions(source), key=lambda x: x["time"], reverse=True)
+    head = _json_load(head_file(source), {}).get("version")
+    current = None
+    if head and any(item["version"] == head for item in items):
+        current = _json_load(output_root() / "runs" / head / "version.json", None)
+    return {"dataset": _dataset_meta(source), "versions": items, "analysis": current}
+
+
+@app.post("/api/datasets/restore")
+def restore(request: RestoreRequest):
+    source = _safe_path(request.file_path)
+    if request.version is not None and not any(x["version"] == request.version for x in versions(source)):
+        raise HTTPException(404, "This version is unavailable.")
+    save_head(source, request.version)
+    return open_dataset(request)
 
 
 @app.post("/api/inspect")
@@ -935,146 +1066,163 @@ def inspect_dataset(request: InspectRequest) -> dict[str, Any]:
     return _inspect_dataset(source)
 
 
-def _apply_selected_cleaning(before: pd.DataFrame, selected_issue_ids: list[str] | None, skip_cleaning: bool, apply_defaults: bool = True) -> tuple[pd.DataFrame, list[dict[str, Any]], list[str]]:
-    frame = before.copy()
-    audit: list[dict[str, Any]] = []
-    log: list[str] = []
-    selected = set(selected_issue_ids or [])
-    def enabled(key: str) -> bool:
-        return bool(selected) and key in selected
-    if skip_cleaning:
-        log.append("Cleaning skipped by user (raw analysis).")
-        return frame, audit, log
+@app.get("/api/jobs/{job_id}")
+def job_status(job_id: str):
+    return status(job_id)
 
-    # Legacy calls with no selected-issue field retain the default cleaning profile.
-    if not selected and apply_defaults:
-        selected = {"duplicates", "missing_values", "format_normalization", "outliers"}
-        def enabled(key: str) -> bool:  # type: ignore[no-redef]
-            return key in selected
 
-    if enabled("duplicates"):
-        duplicate_mask = frame.duplicated(keep="first")
-        dup = int(duplicate_mask.sum())
-        frame["__duplicate_flag__"] = duplicate_mask
-        if dup > 0:
-            audit.append({"column":"__duplicate_flag__","issue":"duplicate_rows","action":"flag_duplicates","rows_affected":dup,"before":f"{len(before)} rows","after":f"{len(frame)} rows"})
-            log.append(f"Flagged {dup} duplicate rows; all source rows were preserved.")
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: str):
+    return status(job_id, True)
 
-    if enabled("format_normalization"):
-        affected = 0
-        cols = []
-        for col in frame.select_dtypes(include=["object"]).columns:
-            s0 = frame[col].astype(str)
-            s1 = s0.str.replace(r"[\$,€£₼%]", "", regex=True).str.strip()
-            changed = int((s0 != s1).sum())
-            if changed > 0:
-                frame[col] = s1.replace({"": pd.NA, "nan": pd.NA, "None": pd.NA})
-                affected += changed
-                cols.append(col)
-                audit.append({"column":col,"issue":"format_anomaly","action":"normalize_currency_percent_strings","rows_affected":changed,"before":"mixed/currency strings","after":"normalized numeric strings"})
-        if cols:
-            log.append(f"Normalized formatting in {len(cols)} columns ({affected} values).")
 
-    if enabled("missing_values"):
-        for col in frame.columns:
-            miss = int(frame[col].isna().sum())
-            if miss <= 0:
-                continue
-            if pd.api.types.is_numeric_dtype(frame[col]):
-                fill = frame[col].median()
-                frame[col] = frame[col].fillna(fill)
-                action = "fill_missing_median"
-            else:
-                mode = frame[col].mode(dropna=True)
-                fill = mode.iloc[0] if not mode.empty else "Unknown"
-                frame[col] = frame[col].fillna(fill)
-                action = "fill_missing_mode"
-            audit.append({"column":col,"issue":"missing_values","action":action,"rows_affected":miss,"before":"null","after":str(fill)[:80]})
-        if any(a["issue"]=="missing_values" for a in audit):
-            total = sum(a["rows_affected"] for a in audit if a["issue"]=="missing_values")
-            log.append(f"Imputed {total} missing values.")
+@app.post("/api/workflows/run")
+def run_rules(request: WorkflowRequest):
+    with operation(request.job_id):
+        return _run_rules(request)
 
-    if enabled("outliers"):
-        frame["__outlier_flag__"] = False
-        flagged = 0
-        for col in frame.select_dtypes(include=["number"]).columns:
-            if col == "__outlier_flag__":
-                continue
-            series = pd.to_numeric(frame[col], errors="coerce")
-            std = series.std(ddof=0)
-            if std and std > 0:
-                mask = ((series - series.mean()) / std).abs() > 3
-                n = int(mask.sum())
-                if n > 0:
-                    frame.loc[mask, "__outlier_flag__"] = True
-                    flagged += n
-                    audit.append({"column":col,"issue":"outlier","action":"flag_outlier_zscore_gt_3","rows_affected":n,"before":"unflagged","after":"flagged"})
-        log.append(f"Flagged {int(frame['__outlier_flag__'].sum())} outlier rows." if "__outlier_flag__" in frame.columns else "Outlier scan completed.")
-        if "__outlier_flag__" in frame.columns:
-            frame = frame.drop(columns=["__outlier_flag__"])  # keep cleaned output schema stable
 
-    if not log:
-        log.append("No cleaning actions selected.")
-    return frame, audit, log
+def _run_rules(request):
+    paths = [_safe_path(f) for f in request.files]
+    folder = output_root() / "runs" / uuid4().hex
+    try:
+        result, frames = run_workflow(paths, request.workflow)
+        export_report(folder, result, frames)
+        checkpoint("Publishing report")
+        atomic_json(folder / "sources.json", list(map(str, paths)))
+    except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
+        raise HTTPException(422, str(exc)[:300]) from exc
+    finally:
+        if folder.exists() and not (folder / "sources.json").exists():
+            shutil.rmtree(folder, ignore_errors=True)
+    # Bound the preview. The complete reconciliation is in audit.json.
+    details = result.pop("details")
+    if hasattr(details, "stream"):
+        preview = (details.exceptions + details.matches)[:100]
+        details.stream.close()
+    else:
+        preview = sorted(details, key=lambda row: row["status"] == "matched")[:100]
+    return {**result, "run": folder.name, "total": len(details), "details": preview}
+
+
+@app.get("/api/runs/{run}/{artifact}")
+def run_file(run: str, artifact: str):
+    if not re.fullmatch("[a-f0-9]{32}", run) or artifact not in {
+        "report.xlsx", "audit.json", "summary.html", "cleaned_data.csv"
+    }:
+        raise HTTPException(404, "Unknown artifact.")
+    path = output_root() / "runs" / run / artifact
+    if not path.is_file() or not (path.parent / "sources.json").is_file():
+        raise HTTPException(404, "Report has expired. Run the workflow again.")
+    return FileResponse(path, filename=artifact)
+
+
+@app.delete("/api/datasets/upload")
+def delete_upload(request: InspectRequest):
+    try:
+        source = _safe_path(request.file_path)
+        remove_upload(output_root(), source)
+        head_file(source).unlink(missing_ok=True)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, "Could not remove the selected upload and its derived reports.") from exc
+    return {"deleted": True}
+
+
+@app.post("/api/datasets/export/{kind}")
+def export_dataset(kind: str, request: InspectRequest):
+    if kind not in {"csv", "json", "xlsx"}:
+        raise HTTPException(400, "Choose CSV, JSON or XLSX.")
+    path = _safe_path(request.file_path)
+    if path.suffix.lower() == "." + kind:
+        return FileResponse(path)
+    frame, _ = _read_dataframe(path)
+    if kind == "json":
+        return Response(frame.to_json(orient="records", date_format="iso", force_ascii=False),
+                        media_type="application/json")
+    if kind == "csv":
+        return Response(frame.to_csv(index=False), media_type="text/csv")
+    output = io.BytesIO()
+    workbook(output, [frame], [{"source": path.name, "rows": len(frame)}], [], [], raw=True)
+    return Response(output.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+@app.post("/api/datasets/original")
+def original(request: InspectRequest):
+    path = _safe_path(request.file_path)
+    return FileResponse(path, filename=path.name)
 
 
 @app.post("/api/analyze")
 def analyze(request: AnalyzeRequest) -> dict[str, Any]:
+    with operation(request.job_id):
+        folder = output_root() / "runs" / uuid4().hex
+        try:
+            return _clean_version(request, folder)
+        finally:
+            if folder.exists() and not (folder / "version.json").exists():
+                shutil.rmtree(folder, ignore_errors=True)
+
+
+def _clean_version(request, folder):
+    from backend.tools import clean_frame, _compute_analysis, _build_figures, _sanitize
     source = _safe_path(request.file_path)
-    before, _ = _read_dataframe(str(source))
-    selected = request.selected_issue_ids or []
-    selected_provided = "selected_issue_ids" in request.model_fields_set
-    use_script_path = bool(request.skip_cleaning or selected_provided)
-
-    if use_script_path:
-        cleaned, script_audit, script_log = _apply_selected_cleaning(before, selected, request.skip_cleaning, apply_defaults=not selected_provided)
-        DEFAULT_CLEANED.parent.mkdir(parents=True, exist_ok=True)
-        cleaned.to_csv(DEFAULT_CLEANED, index=False)
-        audit_frame = pd.DataFrame(script_audit, columns=["column", "issue", "action", "rows_affected", "before", "after"])
-        AUDIT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        audit_frame.to_csv(AUDIT_LOG_PATH, index=False)
-        clean_result = {"status":"success","rows_before":len(before),"rows_after":len(cleaned),"cleaning_audit_log":script_log}
+    before, _ = _read_dataframe(source)
+    dataset_id = before.attrs["source_sha256"]
+    checkpoint("Cleaning", len(before))
+    folder.mkdir(parents=True)
+    timestamp = _now_iso()
+    if request.skip_cleaning:
+        cleaned, retained, audit = before.copy(), before, []
     else:
-        clean_result = json.loads(profile_and_clean_data(str(source), mode="clean"))
-        if clean_result.get("status") != "success":
-            raise HTTPException(status_code=500, detail=clean_result.get("error") or "Cleaning failed.")
-        script_audit, script_log = [], []
-
-    analysis = json.loads(analyze_kpis_and_anomalies(str(DEFAULT_CLEANED)))
-    if analysis.get("status") != "success":
-        raise HTTPException(status_code=500, detail=analysis.get("error") or "Analysis failed.")
-    rows = int(clean_result.get("rows_after") or len(before))
-    anomalies_obj = analysis.get("anomalies")
-    if isinstance(anomalies_obj, dict):
-        anomaly_count = int(anomalies_obj.get("count") or 0)
-    elif isinstance(anomalies_obj, list):
-        anomaly_count = len(anomalies_obj)
+        cleaned, audit, _, _, retained = clean_frame(before)
+    checkpoint("Computing metrics", len(cleaned))
+    cleaned.to_csv(folder / "cleaned_data.csv", index=False)
+    parameters = {} if request.skip_cleaning else {
+        "deduplicate": "exact first", "impute": "median/mode/unknown", "outliers": "flag IQR and z-score"}
+    for entry in audit:
+        entry.update(time=timestamp, affected=1, row_id=f"{dataset_id}:{entry['row_number']}")
+    pd.DataFrame(audit).to_csv(folder / "audit_log.csv", index=False)
+    pd.DataFrame({"source_row": retained.index + 2}).to_csv(folder / "lineage.csv", index=False)
+    mixed = any(str(c).casefold() in {"currency","ccy","currency_code","valyuta"} and
+                before[c].nunique(dropna=False) > 1 for c in before)
+    charts = {"figures": {}}
+    if mixed:
+        analysis = {"mixed_currencies": True, "anomalies": [
+            {"metric": a["column"], "value": a["original_value"], "direction": "outlier",
+             "rules_triggered": ["review within currency"]} for a in audit if a["action"] == "flag_outlier"]}
     else:
-        anomaly_count = int(analysis.get("anomaly_count") or 0)
-    metric = ((analysis.get("kpis") or {}).get("primary_metric_column")) or analysis.get("primary_metric") or "key metric"
-    executive_summary = (
-        "## Executive Summary\n"
-        f"- **Dataset `{source.name}`** audited with **{rows} rows preserved** and primary metric **{metric}** profiled.\n"
-        f"- **Anomaly signal:** **{anomaly_count} anomalies** detected; review spikes and outliers before business decisions.\n"
-        "- **Next actions:** 1) Validate top anomalies with owners 2) Refresh source data and rerun the analysis."
-    )
-    report = json.loads(generate_bi_outputs(str(DEFAULT_CLEANED), executive_summary))
-    if report.get("status") != "success":
-        report = {"status": "warning", "error": report.get("error")}
-    response = _analysis_response(source, before)
-    if use_script_path:
-        # merge script audit into cleaning response for transparency
-        cleaning = response.get("cleaning") or {}
-        cleaning["audit_entries"] = script_audit
-        cleaning["audit_entry_count"] = len(script_audit)
-        cleaning["audit_preview"] = [f"{a.get('action')} | {a.get('column')} | rows={a.get('rows_affected')} | {a.get('before')} -> {a.get('after')}" for a in script_audit][:20]
-        cleaning["summary"] = script_log
-        response["cleaning"] = cleaning
-    response["executed_script"] = _executed_cleaning_script(source, request.selected_issue_ids, request.skip_cleaning, apply_defaults=not selected_provided)
-    response["script_language"] = "python"
-    response["selected_issue_ids"] = request.selected_issue_ids
-    response["skipped_cleaning"] = bool(request.skip_cleaning)
-    return response
+        analysis = _compute_analysis(cleaned)
+        try:
+            charts["figures"] = {name: json.loads(fig.to_json()) for name, fig in _build_figures(analysis).items()}
+        except (ValueError, TypeError, KeyError, IndexError):
+            logger.warning("Using basic metric chart for this schema.")
+        analysis.pop("primary_metric_values", None)
+        analysis = _sanitize(analysis)
+    (folder / "charts.json").write_text(json.dumps(charts), encoding="utf8")
+    count = len(analysis.get("anomalies", []))
+    report = (f"# Data quality audit\n\n{source.name} · {timestamp}\n\n"
+              f"Rows: {len(before)} → {len(cleaned)}. Audit events: {len(audit)}. "
+              f"Anomalies for review: {count}.\n")
+    if mixed:
+        report += "Multiple currencies detected. Use Reconcile for separate currency totals."
+    (folder / "summary.md").write_text(report, encoding="utf8")
+    result = _analysis_response(source, before, cleaned, analysis, audit, charts, folder, report, mixed)
+    result.update(run=folder.name, executed_script=_executed_cleaning_script(source, skip_cleaning=request.skip_cleaning),
+                  script_language="python", skipped_cleaning=request.skip_cleaning)
+    cleaning = result["cleaning"]
+    cleaning["operation"] = {"time": timestamp, "action": "skip" if request.skip_cleaning else "clean",
+                             "parameters": parameters, "dataset_id": dataset_id,
+                             "affected": len({r["row_number"] for r in audit})}
+    workbook(folder / "report.xlsx", [cleaned], [{k: v for k, v in cleaning.items()
+             if k not in {"audit_entries", "audit_preview"}}], result["anomalies"], audit)
+    (folder / "audit.json").write_text(json.dumps(cleaning, default=str), encoding="utf8")
+    (folder / "sources.json").write_text(json.dumps([str(source)]), encoding="utf8")
+    cleaning["audit_entries"] = audit[:200]
+    result["anomalies"] = result["anomalies"][:100]
+    checkpoint("Publishing version")
+    atomic_json(folder / "version.json", result)
+    save_head(source, folder.name)
+    return result
 
 
 def _normalize_history(items: list[dict[str, Any]] | None) -> list[dict[str, str]]:
@@ -1132,123 +1280,168 @@ def _wants_obsidian_save(message: str) -> bool:
     return any(k in q for k in keys)
 
 
-def _run_chat(message: str, path: str, request: ChatRequest) -> tuple[str, Any, Any, dict[str, Any]]:
-    history = _normalize_history(request.history)
-    provider_mode = normalize_provider_mode(request.provider_mode)
+def _prepare(request: ChatRequest):
+    from backend.plans import provider_request
+    if request.reconciliation:
+        if request.reconciliation.files[:1] != [request.file_path]:
+            raise HTTPException(400, "The first mapping must match the selected source.")
+        for path in request.reconciliation.files:
+            _safe_path(path)
+    if request.offline or not request.file_path:
+        raise HTTPException(400, "Choose a dataset and enable AI before requesting a plan.")
     try:
-        try:
-            answer, payload, trace, meta = run_chat_request(
-                message,
-                file_path=path,
-                model_name=request.model_name,
-                provider_mode=provider_mode,
-                conversation_history=history,
-                api_key=request.api_key,
-                custom_provider=request.custom_provider,
-            )
-        except TypeError:
-            # backward compat
-            result = run_chat_request(
-                message,
-                path,
-                request.model_name,
-                provider_mode,
-                None,
-                request.api_key,
-                request.custom_provider,
-                history,
-            )
-            if isinstance(result, tuple) and len(result) == 4:
-                answer, payload, trace, meta = result
-            else:
-                answer, payload, trace = result
-                meta = {"provider_used": "local", "model_used": request.model_name or LOCAL_MODEL_DEFAULT, "context_mode": "local", "sent_fields": ["local_runtime"], "column_names_sent": [], "rows_sent": 0}
-        return answer, payload, trace, meta
+        return provider_request(request.message, _safe_path(request.file_path), request.provider_mode, request.model_name)
     except ValueError as exc:
-        # actionable config errors (missing key etc.)
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception("Chat request failed")
-        raise HTTPException(status_code=500, detail=f"Chat failed: {exc}") from exc
+        raise HTTPException(400, str(exc)) from exc
 
 
-def _extract_executed_script(trace: list[dict[str, Any]] | None) -> str | None:
-    for item in reversed(trace or []):
-        if not isinstance(item, dict):
-            continue
-        result = item.get('result') if isinstance(item.get('result'), dict) else {}
-        for key in ('python_code', 'code', 'script', 'executed_script'):
-            val = result.get(key)
-            if isinstance(val, str) and val.strip():
-                return val
-        args = item.get('arguments') if isinstance(item.get('arguments'), dict) else {}
-        for key in ('python_code', 'code', 'script'):
-            val = args.get(key)
-            if isinstance(val, str) and val.strip():
-                return val
-        details = item.get('details') if isinstance(item.get('details'), dict) else {}
-        for key in ('python_code', 'code', 'script'):
-            val = details.get(key)
-            if isinstance(val, str) and val.strip():
-                return val
-        # sometimes trace stores tool call payload directly
-        for key in ('python_code', 'executed_script'):
-            val = item.get(key)
-            if isinstance(val, str) and val.strip():
-                return val
-    return None
+@app.post("/api/chat/review")
+def review(request: ChatRequest):
+    from backend.plans import fingerprint
+    body, _ = _prepare(request)
+    return {"body": body, "approval": fingerprint(body)}
 
+
+def _preview_query_rows(rows, limit=5):
+    return json.dumps(rows[:limit], ensure_ascii=False, default=str)
+
+
+def _format_plan_answer(plan, result, rows, frame, trace):
+    from backend.plans import CLEANING_ACTIONS
+    parts = []
+    cleaning = [entry for entry in trace if entry.get("action") in CLEANING_ACTIONS]
+    if cleaning:
+        parts.append("Executed locally in memory; original file unchanged.")
+        for entry in cleaning:
+            parts.append(
+                f"{entry['action']} affected {entry.get('affected', 0)} row(s) "
+                f"({entry.get('rows_before', 0)} -> {entry.get('rows_after', 0)})."
+            )
+    analytical = [step.action for step in plan.steps if step.action not in CLEANING_ACTIONS]
+    if not analytical:
+        return " ".join(parts)
+    if "describe_dataset" in analytical:
+        lines = [f"Dataset has {len(frame)} rows and {len(frame.columns)} columns."]
+        for row in rows[:60]:
+            if isinstance(row, dict) and "column" in row:
+                lines.append(
+                    f"- {row.get('column')} ({row.get('dtype')}): {row.get('non_null')} non-null, "
+                    f"{row.get('missing')} missing, {row.get('unique')} distinct"
+                )
+        if len(rows) > 60:
+            lines.append(f"... and {len(rows) - 60} more columns.")
+        return (" ".join(parts) + "\n" if parts else "") + "\n".join(lines)
+    if plan.steps[-1].action == "count_rows":
+        count = rows[0].get("count", 0) if rows and isinstance(rows[0], dict) else int(len(result))
+        summary = f"{count} rows match the request."
+        return (" ".join(parts) + " " if parts else "") + summary
+    prefix = f"{len(result)} result rows."
+    if parts:
+        prefix = " ".join(parts) + " " + prefix
+    label = " Grouped/aggregated result:" if plan.steps[-1].action == "group_aggregate" else ""
+    detail = _preview_query_rows(rows)
+    if len(result) > len(rows[:5]):
+        detail += f" (showing first 5 of {len(result)} result rows)"
+    return f"{prefix}{label} {detail}".strip()
 
 
 @app.post("/api/chat")
-def chat(request: ChatRequest) -> dict[str, Any]:
-    path = str(_safe_path(request.file_path)) if request.file_path else str(DEFAULT_CLEANED)
-    answer, payload, trace, meta = _run_chat(request.message, path, request)
-    script = _extract_executed_script(trace)
-    # Normalize privacy audit for all chat responses
-    provider_used = str(meta.get("provider_used") or ("gemini" if normalize_provider_mode(request.provider_mode) == PROVIDER_ENV_GEMINI else "ollama"))
-    if provider_used == "local":
-        provider_used = "ollama"
-    context_mode = str(meta.get("context_mode") or ("headers_only" if provider_used == "gemini" else "local_ollama"))
-    if provider_used == "ollama":
-        context_mode = "local_ollama"
-    audit = _privacy_audit_base(
-        provider_used=provider_used,
-        model_used=meta.get("model_used"),
-        context_mode=context_mode,
-        consent_given=bool(meta.get("consent_given", False)),
-        preview_id=meta.get("preview_id"),
-        privacy_guard_passed=bool(meta.get("privacy_guard_passed", True if provider_used != "gemini" else False)),
-        raw_rows_sent=int(meta.get("raw_rows_sent", 0)),
-        sent_fields=list(meta.get("sent_fields", [])),
-        column_names_sent=list(meta.get("column_names_sent", [])),
-        approved_summary_sent=meta.get("approved_summary_sent"),
-        filtered_out_items=list(meta.get("filtered_out_items", [])),
-        kept_local_items=list(meta.get("kept_local_items", ["original_uploaded_file","raw_rows","cell_values","excel_metadata_sheets","full_computed_tables","audit_log_csv","python_execution_stdout"])),
-        exact_outbound_payload=meta.get("exact_outbound_payload"),
+def chat(request: ChatRequest):
+    from backend.plans import (
+        CLEANING_ACTIONS, SUPPORTED_ACTIONS_HINT, execute, fingerprint, is_schema_question,
+        metadata_answer, response_plain_text, respond_text, try_parse_plan, translate,
     )
-    # Keep legacy fields for compatibility
-    meta_out = dict(meta or {})
-    meta_out.update({k: audit[k] for k in ("request_id","timestamp","provider_used","model_used","context_mode","consent_given","preview_id","privacy_guard_passed","raw_rows_sent","sent_fields","column_names_sent","approved_summary_sent","filtered_out_items","kept_local_items","payload_bytes","exact_outbound_payload")})
-    return {
-        "status": "success",
-        "answer": answer,
-        "payload": payload,
-        "trace": trace,
-        "executed_script": script,
-        "provider_used": audit["provider_used"],
-        "model_used": audit["model_used"],
-        "context_mode": audit["context_mode"],
-        "sent_fields": audit["sent_fields"],
-        "column_names_sent": audit["column_names_sent"],
-        "privacy": meta_out,
-        "privacy_audit": audit,
-    }
+    body, frame = _prepare(request)
+    mode = request.provider_mode
+    if request.approval != fingerprint(body):
+        raise HTTPException(409, "Review the current request before sending.")
+    audit = _privacy_audit_base(
+        provider_used="ollama" if mode == "local" else mode, model_used=body["model"],
+        context_mode="headers_only", consent_given=True, preview_id=None,
+        privacy_guard_passed=True, raw_rows_sent=0,
+        sent_fields=["column_names", "dtypes", "row_count", "null_counts", "question"],
+        column_names_sent=list(frame.columns), approved_summary_sent=None, filtered_out_items=[],
+        kept_local_items=["original file", "rows", "cell values", "history", "results", "audit log"],
+        exact_outbound_payload=body,
+    )
+    conversational = _is_simple_conversational_message(request.message)
+    schema = is_schema_question(request.message)
+    result = None
+    plan = None
+    trace = []
+    kind = None
+    answer = ""
+    try:
+        if conversational or schema:
+            content = respond_text(body, mode).strip()
+            if schema:
+                schema_plan = try_parse_plan(content)
+                if schema_plan is not None and not all(step.action == "describe_dataset" for step in schema_plan.steps):
+                    schema_plan = None
+                if schema_plan is not None:
+                    plan = schema_plan
+                else:
+                    answer = response_plain_text(content) or metadata_answer(frame)
+                    payload, kind = {"status": "success", "kind": "schema", "answer": answer}, "schema"
+            else:
+                answer = content or "Hello! I'm ready to help analyze this dataset. Ask about cleaning, totals, anomalies, exports, or reconciliation."
+                payload, kind = {"status": "success", "kind": "conversation", "message": answer}, "conversation"
+        if plan is None and not conversational and not (schema and kind == "schema"):
+            plan = translate(body, mode)
+        if plan is not None:
+            def compare_selected():
+                selection = request.reconciliation
+                if not selection or len(selection.files) < 2 or selection.files[0] != request.file_path:
+                    raise ValueError("Select the source files and mappings in Reconcile first.")
+                result = run_rules(selection)
+                return result["pairs"]
+
+            if any(step.action == "reconcile_files" for step in plan.steps) and len(plan.steps) != 1:
+                raise ValueError("Reconciliation requires a standalone plan.")
+            result, trace = execute(frame, plan, compare_selected)
+            query_folder = output_root() / "runs" / uuid4().hex
+            query_folder.mkdir(parents=True)
+            sources = request.reconciliation.files if request.reconciliation else [request.file_path]
+            (query_folder / "sources.json").write_text(json.dumps([str(_safe_path(path)) for path in sources]), encoding="utf8")
+            (query_folder / "audit.json").write_text(json.dumps({"plan": plan.model_dump(), "audit": trace,
+                "rows": json.loads(result.to_json(orient="records", date_format="iso"))}, ensure_ascii=False), encoding="utf8")
+            rows = json.loads(result.head(100).to_json(orient="records", date_format="iso"))
+            kind = ("cleaning" if any(step.action in CLEANING_ACTIONS for step in plan.steps)
+                    else "schema" if all(step.action == "describe_dataset" for step in plan.steps) else "query")
+            payload = {"status": "success", "run": query_folder.name, "plan": plan.model_dump(exclude_defaults=True),
+                       "rows": rows, "row_count": len(result), "audit": trace, "kind": kind}
+            answer = _format_plan_answer(plan, result, rows, frame, trace)
+    except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
+        message = str(exc)
+        if "Invalid or unsupported plan" in message:
+            answer = message[:800]
+        elif conversational:
+            answer = message[:400] or "Could not complete that message."
+        elif schema and plan is None:
+            answer = message[:400] or "Could not answer the schema question."
+        else:
+            answer = f"Plan could not run: {message[:500]} {SUPPORTED_ACTIONS_HINT}".strip()
+        payload, trace = {"status": "error", "error": answer}, []
+    except Exception:
+        answer = "Provider unavailable or plan failed. Check the endpoint, configuration and selected columns."
+        payload, trace = {"status": "error", "error": answer}, []
+    chart = None
+    last_action = plan.steps[-1].action if plan is not None else None
+    if (last_action in {"group_aggregate", "filter_rows", "sort_top_n", "count_rows"}
+            and payload["status"] == "success" and result is not None
+            and len(result.columns) == 2 and pd.api.types.is_numeric_dtype(result.iloc[:, 1])):
+        points = [{"label": str(k), "value": float(v)} for k, v in result.head(30).itertuples(index=False, name=None)
+                  if pd.notna(v) and _numeric(v) is not None]
+        chart = {"title": f"{result.columns[1]} by {result.columns[0]}", "kind": "bar", "points": points}
+    return {"status": payload["status"], "answer": answer, "payload": payload, "trace": trace, "chart": chart,
+            "context_mode": "headers_only", "privacy_audit": audit, "provider_used": audit["provider_used"]}
 
 
 @app.post("/api/chat/summary-preview")
 def chat_summary_preview(request: SummaryPreviewRequest) -> dict[str, Any]:
-    path = str(_safe_path(request.file_path)) if request.file_path else str(DEFAULT_CLEANED)
+    if not request.file_path:
+        raise HTTPException(400, "Select a dataset first.")
+    path = str(_safe_path(request.file_path))
     preview = _build_summary_preview(path, request.user_question, request.max_items)
     audit = _privacy_audit_base(
         provider_used="none_local_only",
@@ -1279,105 +1472,13 @@ def chat_summary_preview(request: SummaryPreviewRequest) -> dict[str, Any]:
 
 @app.post("/api/chat/explain-approved")
 def chat_explain_approved(request: ExplainApprovedRequest) -> dict[str, Any]:
-    _cleanup_preview_store()
-    if request.consent_approved is not True:
-        raise HTTPException(status_code=403, detail="Consent required: set consent_approved=true after reviewing the exact preview.")
-    preview = _PREVIEW_STORE.get(request.preview_id)
-    if not preview:
-        raise HTTPException(status_code=400, detail="Preview not found or expired. Generate a new summary preview.")
-    if str(request.preview_hash) != str(preview.get("preview_hash")):
-        raise HTTPException(status_code=400, detail="Preview hash mismatch. Regenerate the summary preview.")
-    if request.file_path:
-        req_path = str(_safe_path(request.file_path))
-        if req_path != str(preview.get("file_path")):
-            raise HTTPException(status_code=400, detail="Preview file_path mismatch.")
-    selected_ids = [str(x) for x in (request.selected_item_ids or [])]
-    if not selected_ids:
-        raise HTTPException(status_code=400, detail="Select at least one approved summary item.")
-    allowed = {str(item["id"]): item for item in (preview.get("candidate_items") or [])}
-    unknown = [i for i in selected_ids if i not in allowed]
-    if unknown:
-        raise HTTPException(status_code=400, detail="Selected items do not match the stored preview.")
-    selected_items = [allowed[i] for i in selected_ids][:10]
-    # Re-run PII guard on final selected metrics
-    for item in selected_items:
-        blob = json.dumps(item, ensure_ascii=False)
-        reasons = _contains_pii_value(blob)
-        if reasons or _is_sensitive_column(str(item.get("label") or "")):
-            raise HTTPException(status_code=400, detail=f"Privacy guard blocked selected item: {item.get('id')}")
-
-    provider_mode = normalize_provider_mode(request.provider_mode or PROVIDER_ENV_GEMINI)
-    if provider_mode != PROVIDER_ENV_GEMINI:
-        # approved-summary endpoint is specifically for Gemini cloud explanation; keep behavior explicit
-        raise HTTPException(status_code=400, detail="Approved-summary explanation currently supports provider_mode='gemini' only.")
-
-    column_names = list(preview.get("column_names") or [])[:200]
-    approved_summary_sent = [{k: item[k] for k in ("id","label","value","unit_or_type")} for item in selected_items]
-    system_prompt = (
-        "You are a data analyst. Explain ONLY the approved aggregate metrics provided by the user. "
-        "Do not invent missing figures, do not request raw rows, and do not mention individual records. "
-        "If the answer is uncertain from aggregates alone, say so clearly."
-    )
-    user_content = (
-        "Column names (headers only): " + json.dumps(column_names, ensure_ascii=False)
-        + "\nUser question: " + str(request.user_question).strip()
-        + "\nApproved aggregate metrics (user-approved): " + json.dumps(approved_summary_sent, ensure_ascii=False)
-        + "\nWrite a concise explanation based only on these metrics."
-    )
-    messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_content}]
-
-    # Reuse Gemini-compatible call path with explicit guard
-    from agent import _gemini_client_for_provider, _payload_bytes, _assert_no_pii
-    provider, client = _gemini_client_for_provider(provider_mode, request.model_name, request.api_key, request.custom_provider)
-    # Guard: only allowed fields
-    for msg in messages:
-        _assert_no_pii(json.dumps(msg, ensure_ascii=False), "approved-summary outbound payload")
-    # no raw-row markers
-    blob = json.dumps(messages, ensure_ascii=False).lower()
-    for marker in ["raw_rows", "sample_rows", "preview_rows", "audit_log", "traceback"]:
-        if marker in blob:
-            raise HTTPException(status_code=400, detail=f"Privacy guard blocked marker: {marker}")
-
-    request_payload = {"model": provider["model"], "messages": messages}
-    try:
-        response = client.chat.completions.create(**request_payload)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception("Approved-summary Gemini call failed")
-        raise HTTPException(status_code=502, detail=f"Gemini request failed: {exc}") from exc
-    answer = str(response.choices[0].message.content or "").strip()
-    audit = _privacy_audit_base(
-        provider_used="gemini",
-        model_used=provider.get("model"),
-        context_mode="approved_summary",
-        consent_given=True,
-        preview_id=request.preview_id,
-        privacy_guard_passed=True,
-        raw_rows_sent=0,
-        sent_fields=["column_names", "user_question", "approved_summary_metrics"],
-        column_names_sent=column_names,
-        approved_summary_sent=approved_summary_sent,
-        filtered_out_items=preview.get("filtered_out_items", []),
-        kept_local_items=["original_uploaded_file","raw_rows","cell_values","excel_metadata_sheets","full_computed_tables","audit_log_csv","python_execution_stdout"],
-        exact_outbound_payload=messages,
-    )
-    return {
-        "status": "success",
-        "answer": answer,
-        "provider_used": audit["provider_used"],
-        "model_used": audit["model_used"],
-        "context_mode": audit["context_mode"],
-        "sent_fields": audit["sent_fields"],
-        "column_names_sent": audit["column_names_sent"],
-        "privacy": audit,
-        "privacy_audit": audit,
-        "approved_item_count": len(approved_summary_sent),
-    }
+    raise HTTPException(403, "Metadata-only mode keeps aggregate metrics local.")
 
 
 @app.post("/api/obsidian/export")
 def export_obsidian(request: ObsidianExportRequest) -> dict[str, Any]:
+    if os.getenv("ROWVAULT_OFFLINE", "").lower() in {"1", "true"}:
+        raise HTTPException(403, "Integrations are disabled in offline mode.")
     content = (request.content or "").strip()
     if not content:
         raise HTTPException(status_code=400, detail="Content is required.")
@@ -1405,57 +1506,7 @@ async def voice_command(
     custom_provider: str | None = Form(default=None),
     save_to_obsidian: bool = Form(default=False),
 ) -> dict[str, Any]:
-    content = await audio.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="Audio file is empty.")
-    engine = _engine_status()
-    effective_mode = provider_mode or engine.get("provider_mode") or PROVIDER_LOCAL
-    is_local = effective_mode == PROVIDER_LOCAL or str(effective_mode).lower().startswith("local")
-    if is_local and engine.get("active") == "local":
-        raise HTTPException(status_code=400, detail="Voice transcription requires cloud mode (Gemini). Local/offline mode blocks cloud calls. Switch to Gemini/cloud demo mode.")
-    transcript = _transcribe_audio_bytes(content, audio.content_type or "audio/webm")
-    try:
-        parsed_history = json.loads(history) if history else []
-        if not isinstance(parsed_history, list):
-            parsed_history = []
-    except Exception:
-        parsed_history = []
-
-    resolved_file = file_path
-    if not resolved_file and dataset_id:
-        for item in SAMPLE_DATASETS:
-            if item["id"] == dataset_id:
-                resolved_file = item["path"]
-                break
-
-    req = ChatRequest(
-        message=transcript,
-        file_path=resolved_file,
-        history=parsed_history,
-        provider_mode=provider_mode,
-        model_name=model_name,
-        api_key=api_key,
-        custom_provider=custom_provider,
-    )
-    path = str(_safe_path(resolved_file)) if resolved_file else str(DEFAULT_CLEANED)
-    answer, payload, trace = _run_chat(transcript, path, req)
-    obsidian = {"obsidian_saved": False, "obsidian_path": None}
-    if save_to_obsidian or _wants_obsidian_save(transcript):
-        obsidian = _save_to_obsidian(
-            title=f"Voice Analysis - {Path(path).name}",
-            answer=answer,
-            dataset_name=Path(path).name,
-            trace=trace if isinstance(trace, list) else [],
-        )
-    return {
-        "status": "success",
-        "transcript": transcript,
-        "answer": answer,
-        "payload": payload,
-        "trace": trace,
-        "executed_script": _extract_executed_script(trace),
-        **obsidian,
-    }
+    raise HTTPException(501, "Use text chat to review the metadata-only request.")
 
 
 @app.get("/api/artifacts/{name}")
@@ -1479,7 +1530,7 @@ def get_artifact(name: str, format: str | None = None):
     if name == "audit" and export_format == "json":
         if not AUDIT_LOG_PATH.exists():
             raise HTTPException(status_code=404, detail="Artifact not found.")
-        audit_frame = pd.read_csv(AUDIT_LOG_PATH).fillna("")
+        audit_frame = pd.read_csv(AUDIT_LOG_PATH, keep_default_na=False, dtype={"original_value": str, "new_value": str})
         return JSONResponse(
             content=json.loads(audit_frame.to_json(orient="records")),
             headers={"Content-Disposition": 'attachment; filename="rowvault_audit.json"'},
@@ -1496,3 +1547,50 @@ def get_artifact(name: str, format: str | None = None):
         raise HTTPException(status_code=404, detail="Artifact not found.")
     return FileResponse(str(path), filename=path.name)
 
+
+class ScheduleInput(BaseModel):
+    workflow: Workflow
+    frequency: str
+    at: str
+    weekday: int = Field(0, ge=0, le=6)
+    day: int = Field(1, ge=1, le=31)
+    files: list[str]
+
+
+@app.get("/api/schedules/list")
+def schedules():
+    from backend.scheduler import history, managed_jobs
+    return {"enabled": bool(os.getenv("ROWVAULT_SCHEDULE_INPUT")),
+            "jobs": [{"name": j.name, "frequency": j.frequency, "at": j.at} for j in managed_jobs()],
+            "history": history()}
+
+
+@app.post("/api/schedules/save")
+def save_schedule(request: ScheduleInput):
+    from backend.scheduler import Schedule, managed_root, managed_jobs
+    root = os.getenv("ROWVAULT_SCHEDULE_INPUT")
+    if not root or not Path(root).is_absolute() or not Path(root).is_dir():
+        raise HTTPException(400, "Configure a local schedule input folder first.")
+    if len(request.files) != len(request.workflow.mappings) or any(
+        not name or Path(name).name != name or Path(name).suffix.lower() not in {".csv", ".xlsx"}
+        for name in request.files
+    ):
+        raise HTTPException(400, "Use a CSV or XLSX filename for each mapping.")
+    if any(job.name == request.workflow.name for job in managed_jobs()):
+        raise HTTPException(409, "Choose a new schedule name or remove the existing schedule.")
+    try:
+        job = Schedule(**request.model_dump(), name=request.workflow.name, folder=root,
+                       created=datetime.now().astimezone().isoformat())
+    except ValueError as exc:
+        raise HTTPException(422, "Check schedule frequency, time and mappings.") from exc
+    target = managed_root() / "schedules" / (hashlib.sha256(job.name.encode()).hexdigest()+".json")
+    atomic_json(target, job.model_dump())
+    return {"saved": True}
+
+
+@app.delete("/api/schedules/remove")
+def remove_schedule(name: str):
+    from backend.scheduler import managed_root
+    target = managed_root() / "schedules" / (hashlib.sha256(name.encode()).hexdigest()+".json")
+    target.unlink(missing_ok=True)
+    return {"deleted": True}

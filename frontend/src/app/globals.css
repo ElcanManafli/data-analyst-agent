@@ -16,6 +16,9 @@
 }
 
 :root {
+  --font-geist-sans: "Segoe UI", Arial;
+  --font-geist-mono: Consolas, monospace;
+  --font-instrument-serif: Georgia;
   color-scheme: light;
   --bg: #ffffff;
   --bg-subtle: #fafafa;

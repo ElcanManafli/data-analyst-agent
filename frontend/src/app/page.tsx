@@ -239,8 +239,8 @@ export default function Home() {
       <div className="hero-grid pointer-events-none absolute inset-0 z-0" aria-hidden="true" />
       <section className="relative z-10 mx-auto flex max-w-7xl flex-col items-center px-4 pb-16 pt-12 text-center sm:px-6 sm:pb-20 sm:pt-20 lg:px-8 lg:pt-24">
         <motion.div className="w-full" initial={{ opacity: 0, y: 10 }} animate={{ opacity: introReady && !showIntro ? 1 : 0, y: introReady && !showIntro ? 0 : 10 }} transition={{ duration: 0.52, ease }}>
-          <h1 className="mx-auto max-w-4xl text-balance text-[2.55rem] font-medium leading-[1.06] tracking-[-0.055em] sm:text-6xl lg:text-7xl">Turn messy spreadsheets into <span className="font-serif italic font-normal tracking-[-0.035em]">trusted</span> BI reports — locally.</h1>
-          <p className="mx-auto mt-5 max-w-2xl text-pretty text-sm leading-6 text-[var(--muted)] sm:mt-6 sm:text-base sm:leading-7">Audit without dropping rows. Find KPIs and anomalies, with data kept local via Ollama or shared with Gemini and OpenRouter by choice—built for business teams and data analysts.</p>
+          <h1 className="mx-auto max-w-4xl text-balance text-[2.55rem] font-medium leading-[1.06] tracking-[-0.055em] sm:text-6xl lg:text-7xl">Automated Data Quality, Reconciliation &amp; Audit</h1>
+          <p className="mx-auto mt-5 max-w-2xl text-pretty text-sm leading-6 text-[var(--muted)] sm:mt-6 sm:text-base sm:leading-7">Compare spreadsheets, review exceptions and repeat your checks with saved workflows. Keep the originals and export a traceable audit report.</p>
           <div className="mt-7 flex flex-col items-center justify-center gap-3 sm:mt-8 sm:flex-row">
             <div className="flex flex-col items-center"><button type="button" onClick={() => setModalOpen(true)} className="inline-flex min-h-12 items-center justify-center gap-2 rounded-md bg-[var(--primary)] px-5 text-sm font-medium text-on-primary transition-transform hover:-translate-y-0.5"><ArrowDownToLine size={16} />Download for Windows</button><span className="mt-2 text-[11px] text-[var(--muted-2)]">Windows 10/11 · macOS via launcher</span></div>
             <Link href="/demo" className="inline-flex min-h-12 items-center justify-center gap-2 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] px-5 text-sm font-medium transition-colors hover:bg-[var(--surface-2)]">Try Live Demo <ArrowRight size={15} /></Link>
@@ -257,11 +257,11 @@ export default function Home() {
 
       <section className="mx-auto max-w-6xl px-4 pb-12 sm:px-6 sm:pb-16">
         <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6">
-          <p className="font-mono text-[10px] uppercase tracking-[0.13em] text-[var(--muted-2)]">Prototype architecture</p>
-          <h3 className="mt-2 text-lg font-medium tracking-tight">How This Prototype Works (Dual-Mode Architecture)</h3>
+          <p className="font-mono text-[10px] uppercase tracking-[0.13em] text-[var(--muted-2)]">Processing architecture</p>
+          <h3 className="mt-2 text-lg font-medium tracking-tight">How RowVault processes your files</h3>
           <div className="mt-4 space-y-3 text-sm leading-6 text-[var(--muted)]">
-            <p>1. Cloud Sandbox (Gemini API): Used in the public web demo for instant testing without installation. Raw dataset rows are not sent to Gemini?only column names and data types are used to generate Python scripts that run locally inside an isolated sandbox.</p>
-            <p>2. Local & On-Premise Mode (Ollama / Qwen): Runs offline on your device or a company's internal server with no external network calls.</p>
+            <p>Cleaning, validation and reconciliation run on your configured Pandas server. Use a local server for offline work.</p>
+            <p>Optional AI converts your reviewed question and schema into a validated JSON plan. Choose Ollama, Gemini or an enterprise endpoint.</p>
           </div>
         </div>
       </section>

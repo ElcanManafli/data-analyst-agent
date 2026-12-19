@@ -19,3 +19,4 @@ history/
 data/telegram_upload.*
 .pytest_cache/
 obsidian_vault/
+scheduled-reports/

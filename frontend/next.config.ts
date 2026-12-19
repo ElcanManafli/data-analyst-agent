@@ -5,7 +5,17 @@ const nextConfig: NextConfig = {
   cacheComponents: true,
   partialPrefetching: true,
   async headers() {
+    const backend = new URL(process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000").origin;
+    const devSocket = process.env.NODE_ENV === "development" ? " ws://127.0.0.1:* ws://localhost:*" : "";
     return [
+      {
+        source: "/demo",
+        headers: [{ key: "Content-Security-Policy",
+          value: "default-src 'self'; script-src 'self' 'unsafe-inline'" +
+            (process.env.NODE_ENV === "development" ? " 'unsafe-eval'" : "") +
+            "; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' " +
+            backend + devSocket + "; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" }],
+      },
       {
         source: "/:path*",
         headers: [

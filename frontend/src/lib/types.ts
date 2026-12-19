@@ -10,14 +10,31 @@ export type ColumnProfile = {
 export type DatasetRowsResponse = { rows: Record<string, unknown>[]; indices: number[]; total: number };
 
 export type DatasetMeta = {
+  dataset_id?: string;
   file_name: string;
   file_path: string;
   rows: number;
   columns: number;
+  column_names?: string[];
   size_bytes: number;
   updated_at: string;
   column_profiles?: ColumnProfile[];
   preview_rows?: Record<string, unknown>[];
+};
+
+export type AuditEntry = {
+  row_number?: number;
+  column?: string;
+  action?: string;
+  original_value?: unknown;
+  new_value?: unknown;
+  issue_flag?: string;
+  source_row_sha256?: string;
+  issue?: string;
+  rows_affected?: number;
+  before?: string;
+  after?: string;
+  source?: string;
 };
 
 export type SampleDataset = {
@@ -56,17 +73,18 @@ export type NumericMetric = {
 };
 
 export type AnalyzeResponse = {
+  run?: string;
   status: string;
   source: { file_name: string; file_path: string };
   dataset: DatasetMeta;
-  cleaned: { file_path: string; rows: number; columns: number; preview_rows: Record<string, unknown>[] };
+  cleaned?: { file_path: string; rows: number; columns: number; column_names: string[]; preview_rows: Record<string, unknown>[] };
   kpis: KPI[];
   summary: {
     numeric_metrics: Record<string, NumericMetric>;
     group_breakdowns: Record<string, { name: string; revenue: number; metric: number }[]>;
     top_n: Record<string, { name: string; revenue: number; metric: number }[]>;
   };
-  cleaning: {
+  cleaning?: {
     rows_before: number;
     rows_after: number;
     rows_preserved_pct: number;
@@ -76,10 +94,11 @@ export type AnalyzeResponse = {
     top_changed_columns: { column: string; changes: number }[];
     audit_entry_count: number;
     audit_preview?: Record<string, unknown>[];
-    audit_entries?: { column?: string; issue?: string; action?: string; rows_affected?: number; before?: string; after?: string; source?: string }[];
+    audit_entries?: AuditEntry[];
     summary?: string[];
   };
-  anomalies: { count?: number; flagged_rows?: Record<string, unknown>[] } | Record<string, unknown>[];
+  anomalies?: Record<string, unknown>[] | { flagged_rows?: Record<string, unknown>[] };
+  anomaly_count?: number;
   charts: Record<string, ChartDef>;
   report: { markdown: string | null; report_path: string | null; excel_path: string | null };
   artifacts: Record<string, string>;
